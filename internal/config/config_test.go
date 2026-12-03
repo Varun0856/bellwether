@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
@@ -52,5 +55,49 @@ func TestKeysRequiredUnlessAuthDisabled(t *testing.T) {
 	c, _ = Load(env(map[string]string{"BELLWETHER_AUTH_DISABLED": "true"}))
 	if err := c.SetKeys(nil); err != nil {
 		t.Fatalf("auth disabled should allow no keys: %v", err)
+	}
+}
+
+func TestGuardDefaults(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LoopThreshold != 10 || c.LoopCooldown != 5*time.Minute {
+		t.Fatalf("threshold=%d cooldown=%s", c.LoopThreshold, c.LoopCooldown)
+	}
+	if c.Limits == nil || c.Limits.DailyBudget("anyone") != 0 {
+		t.Fatal("budget must default to unlimited")
+	}
+}
+
+func TestGuardSettings(t *testing.T) {
+	c, err := Load(env(map[string]string{
+		"BELLWETHER_DAILY_BUDGET_USD":    "25",
+		"BELLWETHER_PROJECT_BUDGETS_USD": "varun0856:50",
+		"BELLWETHER_LOOP_THRESHOLD":      "0",
+		"BELLWETHER_LOOP_COOLDOWN":       "30s",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Limits.DailyBudget("varun0856") != 50_000_000 || c.Limits.DailyBudget("x") != 25_000_000 {
+		t.Fatal("budgets not applied")
+	}
+	if c.LoopThreshold != 0 || c.LoopCooldown != 30*time.Second {
+		t.Fatalf("threshold=%d cooldown=%s", c.LoopThreshold, c.LoopCooldown)
+	}
+}
+
+func TestBadGuardSettings(t *testing.T) {
+	for k, v := range map[string]string{
+		"BELLWETHER_DAILY_BUDGET_USD":    "lots",
+		"BELLWETHER_PROJECT_BUDGETS_USD": "nocolon",
+		"BELLWETHER_LOOP_THRESHOLD":      "1",
+		"BELLWETHER_LOOP_COOLDOWN":       "soon",
+	} {
+		if _, err := Load(env(map[string]string{k: v})); err == nil {
+			t.Errorf("%s=%q should be rejected", k, v)
+		}
 	}
 }

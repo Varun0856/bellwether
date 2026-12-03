@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Varun0856/bellwether/internal/guard"
 )
 
 // Config is the full gateway configuration.
@@ -26,6 +28,11 @@ type Config struct {
 	EventBuffer     int
 	PricesFile      string
 	EventsLog       bool // write one JSON line per call to stdout
+
+	// Guard rails.
+	Limits        *guard.Limits
+	LoopThreshold int           // identical calls in a row that trip the breaker; 0 = off
+	LoopCooldown  time.Duration // how long a tripped run stays blocked
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -39,6 +46,8 @@ func Load(getenv func(string) string) (*Config, error) {
 		EventBuffer:     10000,
 		PricesFile:      getenv("BELLWETHER_PRICES_FILE"),
 		EventsLog:       str(getenv, "BELLWETHER_EVENTS_LOG", "stdout") != "off",
+		LoopThreshold:   10,
+		LoopCooldown:    5 * time.Minute,
 	}
 
 	var err error
@@ -70,6 +79,29 @@ func Load(getenv func(string) string) (*Config, error) {
 			return nil, errors.New("BELLWETHER_EVENT_BUFFER must be a whole number from 1 to 10000000")
 		}
 		c.EventBuffer = n
+	}
+
+	c.Limits, err = guard.ParseLimits(
+		getenv("BELLWETHER_DAILY_BUDGET_USD"),
+		getenv("BELLWETHER_PROJECT_BUDGETS_USD"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("budget settings: %w", err)
+	}
+	if v := getenv("BELLWETHER_LOOP_THRESHOLD"); v != "" {
+		n, err := strconv.Atoi(v)
+		// 1 would trip on every call, so only 0 (off) or 2 and up are valid.
+		if err != nil || n == 1 || n < 0 || n > 1000 {
+			return nil, errors.New("BELLWETHER_LOOP_THRESHOLD must be 0 (off) or a whole number from 2 to 1000")
+		}
+		c.LoopThreshold = n
+	}
+	if v := getenv("BELLWETHER_LOOP_COOLDOWN"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Second {
+			return nil, errors.New("BELLWETHER_LOOP_COOLDOWN must be a duration of at least 1s, such as 5m")
+		}
+		c.LoopCooldown = d
 	}
 
 	defaults := map[string]string{
