@@ -1,0 +1,326 @@
+// Package gateway is the data plane: a reverse proxy that sits between an AI
+// agent and a model provider.
+//
+// Design rules, in priority order:
+//  1. Never break a call. Observation is passive; any failure in it is
+//     swallowed. Nothing here depends on a database or any other service.
+//  2. Never send traffic anywhere the operator did not configure. Upstreams are
+//     fixed at startup; the request path cannot choose a host.
+//  3. Never keep secrets or content. Provider keys pass through untouched and
+//     are not logged; prompts and completions are never stored.
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"path"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/Varun0856/bellwether/internal/auth"
+	"github.com/Varun0856/bellwether/internal/events"
+	"github.com/Varun0856/bellwether/internal/metrics"
+	"github.com/Varun0856/bellwether/internal/pricing"
+	"github.com/Varun0856/bellwether/internal/usage"
+)
+
+const (
+	// KeyHeader carries the Bellwether key. It is removed before forwarding.
+	KeyHeader = "X-Bellwether-Key"
+	// RunHeader optionally groups calls into one agent run. Removed before forwarding.
+	RunHeader = "X-Bellwether-Run-Id"
+)
+
+// Options are the gateway's dependencies.
+type Options struct {
+	Upstreams    map[string]*url.URL
+	Auth         *auth.Store
+	AuthDisabled bool
+	Prices       *pricing.Table
+	Bus          *events.Bus
+	Metrics      *metrics.Registry
+	Logger       *slog.Logger
+	MaxBodyBytes int64
+	// ResponseHeaderTimeout bounds waiting for upstream response headers.
+	ResponseHeaderTimeout time.Duration
+	// Transport overrides the upstream transport (tests).
+	Transport http.RoundTripper
+}
+
+// Gateway is an http.Handler.
+type Gateway struct {
+	opts     Options
+	proxies  map[string]*httputil.ReverseProxy
+	inflight atomic.Int64
+}
+
+type ctxKey struct{}
+
+// call is the per-request record shared between the handler, the proxy hooks
+// and the observer.
+type call struct {
+	id       string
+	start    time.Time
+	project  string
+	runID    string
+	provider string
+	method   string
+	path     string
+	status   int
+	ttfb     time.Duration
+	stream   bool
+	prov     usage.Provider
+}
+
+// New builds a gateway.
+func New(o Options) *Gateway {
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	if o.Metrics == nil {
+		o.Metrics = metrics.New()
+	}
+	g := &Gateway{opts: o, proxies: map[string]*httputil.ReverseProxy{}}
+
+	tr := o.Transport
+	if tr == nil {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          200,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: o.ResponseHeaderTimeout,
+		}
+	}
+
+	g.opts.Metrics.Describe("bellwether_requests_total", "Proxied calls by provider and status class.")
+	g.opts.Metrics.Describe("bellwether_tokens_total", "Tokens observed, by provider and kind.")
+	g.opts.Metrics.Describe("bellwether_cost_micros_total", "Estimated spend in micro-USD.")
+	g.opts.Metrics.Describe("bellwether_cost_unknown_total", "Calls whose cost could not be computed (no usage or unpriced model).")
+	g.opts.Metrics.Describe("bellwether_events_dropped_total", "Events dropped because the queue was full.")
+	g.opts.Metrics.Describe("bellwether_auth_failures_total", "Requests rejected for a missing or invalid Bellwether key.")
+	g.opts.Metrics.Describe("bellwether_upstream_errors_total", "Calls that could not reach the provider.")
+	g.opts.Metrics.Describe("bellwether_inflight_requests", "Requests currently being proxied.")
+	g.opts.Metrics.Gauge("bellwether_inflight_requests", g.inflight.Load)
+	if o.Bus != nil {
+		g.opts.Metrics.Describe("bellwether_events_dropped", "Events dropped because the queue was full.")
+		g.opts.Metrics.Gauge("bellwether_events_dropped", o.Bus.Dropped)
+	}
+
+	for name, up := range o.Upstreams {
+		up := up
+		prov := usage.Provider(name)
+		g.proxies[name] = &httputil.ReverseProxy{
+			Transport:     tr,
+			FlushInterval: -1, // flush every write: streaming must not be delayed
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				c := pr.In.Context().Value(ctxKey{}).(*call)
+				pr.Out.URL.Scheme = up.Scheme
+				pr.Out.URL.Host = up.Host
+				pr.Out.URL.Path = up.Path + c.path
+				pr.Out.URL.RawPath = ""
+				pr.Out.Host = up.Host
+				pr.Out.Header.Del(KeyHeader)
+				pr.Out.Header.Del(RunHeader)
+				// Read plain bodies so usage can be parsed without a decompressor.
+				pr.Out.Header.Set("Accept-Encoding", "identity")
+			},
+			ModifyResponse: func(resp *http.Response) error {
+				c, _ := resp.Request.Context().Value(ctxKey{}).(*call)
+				if c == nil {
+					return nil
+				}
+				c.status = resp.StatusCode
+				c.ttfb = time.Since(c.start)
+				mode := modeFor(resp.Header.Get("Content-Type"))
+				c.stream = mode == modeSSE
+				resp.Body = newObserver(resp.Body, mode, resp.StatusCode, prov, func(obs observation) {
+					g.record(c, obs)
+				})
+				return nil
+			},
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				c, _ := r.Context().Value(ctxKey{}).(*call)
+				status := http.StatusBadGateway
+				kind := "bellwether_upstream_unreachable"
+				if errors.Is(err, context.DeadlineExceeded) {
+					status, kind = http.StatusGatewayTimeout, "bellwether_upstream_timeout"
+				}
+				if errors.Is(err, context.Canceled) {
+					// The client went away; nothing to answer.
+					status, kind = 499, "client_closed_request"
+				}
+				g.opts.Metrics.Add("bellwether_upstream_errors_total", 1, "provider", name)
+				if c != nil {
+					c.status = status
+					g.record(c, observation{aborted: true, errorType: kind})
+				}
+				if status == 499 {
+					return
+				}
+				writeError(w, status, kind, "Bellwether could not get a response from the provider.")
+			},
+			ErrorLog: slog.NewLogLogger(o.Logger.Handler(), slog.LevelDebug),
+		}
+	}
+	return g
+}
+
+// ServeHTTP implements http.Handler.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	provider, rest, ok := splitPath(r.URL.Path)
+	proxy := g.proxies[provider]
+	if !ok || proxy == nil {
+		writeError(w, http.StatusNotFound, "bellwether_unknown_route",
+			"Use /openai/... or /anthropic/... as the base URL prefix.")
+		return
+	}
+
+	project := "anonymous"
+	if !g.opts.AuthDisabled {
+		name, ok := g.opts.Auth.Authenticate(r.Header.Get(KeyHeader))
+		if !ok {
+			g.opts.Metrics.Add("bellwether_auth_failures_total", 1)
+			writeError(w, http.StatusUnauthorized, "bellwether_invalid_key",
+				"Missing or invalid "+KeyHeader+" header.")
+			return
+		}
+		project = name
+	}
+
+	g.inflight.Add(1)
+	defer g.inflight.Add(-1)
+
+	if g.opts.MaxBodyBytes > 0 && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, g.opts.MaxBodyBytes)
+	}
+
+	c := &call{
+		id:       newID(),
+		start:    time.Now(),
+		project:  project,
+		runID:    cleanRunID(r.Header.Get(RunHeader)),
+		provider: provider,
+		method:   r.Method,
+		path:     rest,
+		prov:     usage.Provider(provider),
+	}
+	w.Header().Set("X-Bellwether-Call-Id", c.id)
+	proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
+}
+
+// record turns a finished call into an event and metrics. It runs once per call.
+func (g *Gateway) record(c *call, obs observation) {
+	defer func() { _ = recover() }()
+
+	cost, costKnown := g.opts.Prices.Cost(obs.usage)
+	ev := events.Event{
+		ID:          c.id,
+		Time:        c.start.UTC(),
+		Project:     c.project,
+		Provider:    c.provider,
+		Method:      c.method,
+		Path:        c.path,
+		Model:       obs.usage.Model,
+		Status:      c.status,
+		DurationMS:  time.Since(c.start).Milliseconds(),
+		TTFBMS:      c.ttfb.Milliseconds(),
+		Stream:      c.stream,
+		Input:       obs.usage.Input,
+		Output:      obs.usage.Output,
+		CacheRead:   obs.usage.CacheRead,
+		CacheWrite:  obs.usage.CacheWrite,
+		UsageKnown:  obs.usage.Known,
+		CostMicros:  cost,
+		CostKnown:   costKnown,
+		RunID:       c.runID,
+		ErrorType:   obs.errorType,
+		Aborted:     obs.aborted,
+		Truncated:   obs.truncated,
+		BytesServed: obs.bytes,
+	}
+	if g.opts.Bus != nil {
+		g.opts.Bus.Emit(ev)
+	}
+
+	m := g.opts.Metrics
+	m.Add("bellwether_requests_total", 1, "provider", c.provider, "status_class", statusClass(c.status))
+	if obs.usage.Known {
+		m.Add("bellwether_tokens_total", obs.usage.Input, "provider", c.provider, "kind", "input")
+		m.Add("bellwether_tokens_total", obs.usage.Output, "provider", c.provider, "kind", "output")
+		m.Add("bellwether_tokens_total", obs.usage.CacheRead, "provider", c.provider, "kind", "cache_read")
+		m.Add("bellwether_tokens_total", obs.usage.CacheWrite, "provider", c.provider, "kind", "cache_write")
+	}
+	if costKnown {
+		m.Add("bellwether_cost_micros_total", cost, "provider", c.provider)
+	} else if c.status >= 200 && c.status < 300 {
+		m.Add("bellwether_cost_unknown_total", 1, "provider", c.provider)
+	}
+}
+
+// splitPath turns "/openai/v1/chat/completions" into ("openai", "/v1/chat/completions").
+// The remainder is cleaned so ".." cannot escape the upstream's base path.
+func splitPath(p string) (provider, rest string, ok bool) {
+	p = strings.TrimPrefix(p, "/")
+	provider, rest, _ = strings.Cut(p, "/")
+	if provider == "" {
+		return "", "", false
+	}
+	rest = path.Clean("/" + rest)
+	return provider, rest, true
+}
+
+func cleanRunID(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 128 {
+		s = s[:128]
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.', r == ':':
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func statusClass(s int) string {
+	switch {
+	case s >= 200 && s < 300:
+		return "2xx"
+	case s >= 300 && s < 400:
+		return "3xx"
+	case s >= 400 && s < 500:
+		return "4xx"
+	case s >= 500:
+		return "5xx"
+	}
+	return "other"
+}
+
+func newID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "call_" + hex.EncodeToString(b[:])
+}
+
+func writeError(w http.ResponseWriter, status int, kind, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"error":{"type":"` + kind + `","message":"` + msg + `"}}`))
+}
