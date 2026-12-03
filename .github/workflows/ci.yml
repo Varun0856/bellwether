@@ -1,4 +1,3 @@
-
 name: ci
 on:
   push:
@@ -11,6 +10,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      GIT_DEFAULT_HASH: sha256   # checkout assumes SHA-1 unless told otherwise
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -27,6 +28,8 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     needs: test
+    env:
+      GIT_DEFAULT_HASH: sha256
     steps:
       - uses: actions/checkout@v4
       - name: Build image
