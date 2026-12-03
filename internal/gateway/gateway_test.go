@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/events"
+	"github.com/Varun0856/bellwether/internal/guard"
 	"github.com/Varun0856/bellwether/internal/pricing"
 )
 
@@ -50,6 +52,12 @@ type env struct {
 
 func setup(t *testing.T, upstream http.Handler, authDisabled bool) *env {
 	t.Helper()
+	return setupWith(t, upstream, authDisabled, nil, nil)
+}
+
+func setupWith(t *testing.T, upstream http.Handler, authDisabled bool,
+	grd *guard.Guard, onIncident func(guard.Incident)) *env {
+	t.Helper()
 	up := httptest.NewServer(upstream)
 	t.Cleanup(up.Close)
 	u, _ := url.Parse(up.URL)
@@ -71,6 +79,8 @@ func setup(t *testing.T, upstream http.Handler, authDisabled bool) *env {
 		AuthDisabled: authDisabled,
 		Prices:       pricing.Default(),
 		Bus:          bus,
+		Guard:        grd,
+		OnIncident:   onIncident,
 	})
 	srv := httptest.NewServer(g)
 	t.Cleanup(srv.Close)
@@ -313,5 +323,93 @@ func TestCleanRunID(t *testing.T) {
 	}
 	if got := cleanRunID(strings.Repeat("a", 500)); len(got) != 128 {
 		t.Fatalf("len = %d", len(got))
+	}
+}
+
+func jsonUpstream(calls *atomic.Int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"gpt-4o-mini","usage":{"prompt_tokens":1000,"completion_tokens":500}}`)
+	})
+}
+
+func drain(resp *http.Response) {
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+}
+
+func TestBudgetBlocksWith429(t *testing.T) {
+	var calls atomic.Int64
+	limits, _ := guard.ParseLimits("0.0004", "") // 400 micro-USD; one call costs 450
+	var mu sync.Mutex
+	var incidents []guard.Incident
+	e := setupWith(t, jsonUpstream(&calls), false,
+		guard.New(guard.Options{Limits: limits}),
+		func(inc guard.Incident) { mu.Lock(); incidents = append(incidents, inc); mu.Unlock() })
+
+	drain(e.do(t, "POST", "/openai/v1/chat/completions", "{}", nil))
+	e.sink.wait(t, 1) // the guard is updated before the event is emitted
+
+	resp := e.do(t, "POST", "/openai/v1/chat/completions", "{}", nil)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 429 || !strings.Contains(string(body), "bellwether_budget_exceeded") {
+		t.Fatalf("got %d %s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Error("blocked response needs a Retry-After header")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("blocked call must not reach the provider, upstream saw %d calls", calls.Load())
+	}
+
+	ev := e.sink.wait(t, 2)[1]
+	if ev.Status != 429 || ev.ErrorType != "bellwether_budget_exceeded" {
+		t.Fatalf("blocked call should still produce an event: %+v", ev)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(incidents) != 1 || incidents[0].Reason != guard.ReasonBudget {
+		t.Fatalf("expected one budget incident, got %v", incidents)
+	}
+}
+
+func TestLoopBreakerBlocksOnlyThatRun(t *testing.T) {
+	var calls atomic.Int64
+	e := setupWith(t, jsonUpstream(&calls), false,
+		guard.New(guard.Options{LoopThreshold: 3, Cooldown: time.Minute}), nil)
+
+	for i := 1; i <= 3; i++ {
+		drain(e.do(t, "POST", "/openai/v1/chat/completions", "{}", map[string]string{RunHeader: "r1"}))
+		e.sink.wait(t, i)
+	}
+
+	resp := e.do(t, "POST", "/openai/v1/chat/completions", "{}", map[string]string{RunHeader: "r1"})
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 429 || !strings.Contains(string(body), "bellwether_loop_detected") {
+		t.Fatalf("looping run must be blocked: %d %s", resp.StatusCode, body)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("upstream saw %d calls, want 3", calls.Load())
+	}
+
+	other := e.do(t, "POST", "/openai/v1/chat/completions", "{}", map[string]string{RunHeader: "r2"})
+	drain(other)
+	if other.StatusCode != 200 {
+		t.Fatalf("a different run must not be blocked, got %d", other.StatusCode)
+	}
+}
+
+func TestNoGuardMeansNoBlocking(t *testing.T) {
+	var calls atomic.Int64
+	e := setup(t, jsonUpstream(&calls), false)
+	for i := 0; i < 20; i++ {
+		resp := e.do(t, "POST", "/openai/v1/chat/completions", "{}", nil)
+		drain(resp)
+		if resp.StatusCode != 200 {
+			t.Fatalf("call %d: status %d", i, resp.StatusCode)
+		}
 	}
 }

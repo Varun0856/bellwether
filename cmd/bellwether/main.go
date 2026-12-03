@@ -20,6 +20,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/config"
 	"github.com/Varun0856/bellwether/internal/events"
 	"github.com/Varun0856/bellwether/internal/gateway"
+	"github.com/Varun0856/bellwether/internal/guard"
 	"github.com/Varun0856/bellwether/internal/metrics"
 	"github.com/Varun0856/bellwether/internal/pricing"
 )
@@ -58,6 +59,23 @@ func keygen() {
 	fmt.Printf("Add this to BELLWETHER_KEYS on the server (name:hash, comma separated):\n  myproject:%s\n", hash)
 }
 
+// warnUnknownBudgets catches typos: a budget for a project name that has no
+// API key would silently never apply.
+func warnUnknownBudgets(logger *slog.Logger, cfg *config.Config) {
+	if cfg.AuthDisabled {
+		return
+	}
+	known := map[string]bool{}
+	for _, name := range cfg.Keys {
+		known[name] = true
+	}
+	for _, name := range cfg.Limits.Projects() {
+		if !known[name] {
+			logger.Warn("project budget names a project with no API key, so it will never apply", "project", name)
+		}
+	}
+}
+
 func run() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(logger)
@@ -76,6 +94,7 @@ func run() error {
 	if cfg.AuthDisabled {
 		logger.Warn("authentication is disabled; use this for local development only")
 	}
+	warnUnknownBudgets(logger, cfg)
 
 	prices := pricing.Default()
 	if cfg.PricesFile != "" {
@@ -91,6 +110,13 @@ func run() error {
 	bus := events.NewBus(cfg.EventBuffer, sinks...)
 	bus.Start()
 
+	grd := guard.New(guard.Options{
+		Limits:        cfg.Limits,
+		LoopThreshold: cfg.LoopThreshold,
+		Cooldown:      cfg.LoopCooldown,
+	})
+	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold, "loop_cooldown", cfg.LoopCooldown.String())
+
 	reg := metrics.New()
 	gw := gateway.New(gateway.Options{
 		Upstreams:             cfg.Upstreams,
@@ -102,6 +128,7 @@ func run() error {
 		Logger:                logger,
 		MaxBodyBytes:          cfg.MaxBodyBytes,
 		ResponseHeaderTimeout: cfg.UpstreamTimeout,
+		Guard:                 grd,
 	})
 
 	// No WriteTimeout: streamed responses can legitimately run for minutes.

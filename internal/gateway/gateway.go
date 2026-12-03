@@ -15,18 +15,22 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/events"
+	"github.com/Varun0856/bellwether/internal/guard"
 	"github.com/Varun0856/bellwether/internal/metrics"
 	"github.com/Varun0856/bellwether/internal/pricing"
 	"github.com/Varun0856/bellwether/internal/usage"
@@ -53,6 +57,11 @@ type Options struct {
 	ResponseHeaderTimeout time.Duration
 	// Transport overrides the upstream transport (tests).
 	Transport http.RoundTripper
+	// Guard enforces budgets and loop protection. Nil disables both.
+	Guard *guard.Guard
+	// OnIncident is told about every incident the guard raises. It runs on the
+	// response path, so it must return quickly and never block.
+	OnIncident func(guard.Incident)
 }
 
 // Gateway is an http.Handler.
@@ -71,6 +80,7 @@ type call struct {
 	start    time.Time
 	project  string
 	runID    string
+	key      string // what the guard tracks: the run, or the project
 	provider string
 	method   string
 	path     string
@@ -114,6 +124,8 @@ func New(o Options) *Gateway {
 	g.opts.Metrics.Describe("bellwether_events_dropped_total", "Events dropped because the queue was full.")
 	g.opts.Metrics.Describe("bellwether_auth_failures_total", "Requests rejected for a missing or invalid Bellwether key.")
 	g.opts.Metrics.Describe("bellwether_upstream_errors_total", "Calls that could not reach the provider.")
+	g.opts.Metrics.Describe("bellwether_blocked_total", "Calls blocked by the guard, by reason.")
+	g.opts.Metrics.Describe("bellwether_incidents_total", "Incidents raised by the guard, by reason.")
 	g.opts.Metrics.Describe("bellwether_inflight_requests", "Requests currently being proxied.")
 	g.opts.Metrics.Gauge("bellwether_inflight_requests", g.inflight.Load)
 	if o.Bus != nil {
@@ -123,6 +135,7 @@ func New(o Options) *Gateway {
 
 	for name, up := range o.Upstreams {
 		up := up
+		name := name
 		prov := usage.Provider(name)
 		g.proxies[name] = &httputil.ReverseProxy{
 			Transport:     tr,
@@ -149,7 +162,7 @@ func New(o Options) *Gateway {
 				mode := modeFor(resp.Header.Get("Content-Type"))
 				c.stream = mode == modeSSE
 				resp.Body = newObserver(resp.Body, mode, resp.StatusCode, prov, func(obs observation) {
-					g.record(c, obs)
+					g.record(c, obs, true)
 				})
 				return nil
 			},
@@ -167,7 +180,9 @@ func New(o Options) *Gateway {
 				g.opts.Metrics.Add("bellwether_upstream_errors_total", 1, "provider", name)
 				if c != nil {
 					c.status = status
-					g.record(c, observation{aborted: true, errorType: kind})
+					// Not counted by the guard: these are failures of the path to
+					// the provider, not behaviour of the agent.
+					g.record(c, observation{aborted: true, errorType: kind}, false)
 				}
 				if status == 499 {
 					return
@@ -202,13 +217,6 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		project = name
 	}
 
-	g.inflight.Add(1)
-	defer g.inflight.Add(-1)
-
-	if g.opts.MaxBodyBytes > 0 && r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, g.opts.MaxBodyBytes)
-	}
-
 	c := &call{
 		id:       newID(),
 		start:    time.Now(),
@@ -219,15 +227,80 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		path:     rest,
 		prov:     usage.Provider(provider),
 	}
+	c.key = guard.RunKey(project, c.runID)
+
+	// The guard check is in-memory only, so it adds no measurable latency and
+	// cannot fail because some other service is down.
+	if g.opts.Guard != nil {
+		if d := g.opts.Guard.Check(project, c.key); !d.Allowed {
+			g.block(w, c, d)
+			return
+		}
+	}
+
+	g.inflight.Add(1)
+	defer g.inflight.Add(-1)
+
+	if g.opts.MaxBodyBytes > 0 && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, g.opts.MaxBodyBytes)
+	}
+
 	w.Header().Set("X-Bellwether-Call-Id", c.id)
 	proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
 }
 
-// record turns a finished call into an event and metrics. It runs once per call.
-func (g *Gateway) record(c *call, obs observation) {
+// block answers a call the guard refused. The provider is never contacted.
+// It uses 429 so SDKs treat it as "slow down" rather than a hard failure.
+func (g *Gateway) block(w http.ResponseWriter, c *call, d guard.Decision) {
+	secs := int(math.Ceil(d.RetryAfter.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	kind := "bellwether_" + string(d.Reason)
+
+	var msg string
+	switch d.Reason {
+	case guard.ReasonBudget:
+		msg = "The daily budget for this project is used up. Calls resume at 00:00 UTC."
+	default:
+		msg = fmt.Sprintf("This run was paused because it repeated the same call many times in a row. It resumes in about %d seconds.", secs)
+	}
+
+	g.opts.Metrics.Add("bellwether_blocked_total", 1, "reason", string(d.Reason))
+	if g.opts.Bus != nil {
+		g.opts.Bus.Emit(events.Event{
+			ID:        c.id,
+			Time:      c.start.UTC(),
+			Project:   c.project,
+			Provider:  c.provider,
+			Method:    c.method,
+			Path:      c.path,
+			Status:    http.StatusTooManyRequests,
+			ErrorType: kind,
+			RunID:     c.runID,
+		})
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	w.Header().Set("X-Bellwether-Call-Id", c.id)
+	writeError(w, http.StatusTooManyRequests, kind, msg)
+}
+
+// record turns a finished call into guard state, an event and metrics. It runs
+// once per call. viaUpstream is true when the provider actually answered.
+func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 	defer func() { _ = recover() }()
 
 	cost, costKnown := g.opts.Prices.Cost(obs.usage)
+
+	// Update the guard before emitting the event, so anything that waits for
+	// the event can rely on the guard already knowing about this call.
+	if viaUpstream && g.opts.Guard != nil {
+		fp := guard.Fingerprint{Model: obs.usage.Model, Input: obs.usage.Input, Output: obs.usage.Output}
+		for _, inc := range g.opts.Guard.Record(c.project, c.key, cost, fp) {
+			g.raise(inc)
+		}
+	}
+
 	ev := events.Event{
 		ID:          c.id,
 		Time:        c.start.UTC(),
@@ -269,6 +342,16 @@ func (g *Gateway) record(c *call, obs observation) {
 		m.Add("bellwether_cost_micros_total", cost, "provider", c.provider)
 	} else if c.status >= 200 && c.status < 300 {
 		m.Add("bellwether_cost_unknown_total", 1, "provider", c.provider)
+	}
+}
+
+// raise counts, logs and forwards an incident.
+func (g *Gateway) raise(inc guard.Incident) {
+	g.opts.Metrics.Add("bellwether_incidents_total", 1, "reason", string(inc.Reason))
+	g.opts.Logger.Warn("incident",
+		"reason", string(inc.Reason), "project", inc.Project, "run", inc.Key, "detail", inc.Detail)
+	if g.opts.OnIncident != nil {
+		g.opts.OnIncident(inc)
 	}
 }
 

@@ -3,6 +3,7 @@ package guard
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -57,6 +58,16 @@ func (l *Limits) DailyBudget(project string) int64 {
 		return v
 	}
 	return l.defaultDaily
+}
+
+// Projects lists the project names that have their own budget, sorted.
+func (l *Limits) Projects() []string {
+	names := make([]string, 0, len(l.perProject))
+	for name := range l.perProject {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // parseUSD converts "12.5" into 12_500_000 micro-USD.
