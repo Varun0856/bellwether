@@ -1,0 +1,21 @@
+# Local development database. The password is for local use only:
+# production credentials come from the environment, never from this file.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bellwether
+      POSTGRES_PASSWORD: dev-only-change-me
+      POSTGRES_DB: bellwether
+    ports:
+      - "127.0.0.1:5433:5432"   # reachable from this machine only
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bellwether"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
