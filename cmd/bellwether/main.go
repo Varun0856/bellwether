@@ -1,8 +1,9 @@
 // Command bellwether runs the Bellwether gateway.
 //
-//	bellwether            run the gateway
-//	bellwether keygen     create an API key and print its hash
-//	bellwether version    print the version
+//	bellwether              run the gateway
+//	bellwether keygen       create an API key and print its hash
+//	bellwether test-alert   send a sample alert to the configured Slack webhook
+//	bellwether version      print the version
 package main
 
 import (
@@ -22,6 +23,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/gateway"
 	"github.com/Varun0856/bellwether/internal/guard"
 	"github.com/Varun0856/bellwether/internal/metrics"
+	"github.com/Varun0856/bellwether/internal/notify"
 	"github.com/Varun0856/bellwether/internal/pricing"
 )
 
@@ -34,12 +36,15 @@ func main() {
 		case "keygen":
 			keygen()
 			return
+		case "test-alert":
+			testAlert()
+			return
 		case "version", "--version":
 			fmt.Println("bellwether", version)
 			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, version)\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, test-alert, version)\n", os.Args[1])
 			os.Exit(2)
 		}
 	}
@@ -57,6 +62,39 @@ func keygen() {
 	}
 	fmt.Printf("API key (shown once, give it to your agent as the %s header):\n  %s\n\n", gateway.KeyHeader, key)
 	fmt.Printf("Add this to BELLWETHER_KEYS on the server (name:hash, comma separated):\n  myproject:%s\n", hash)
+}
+
+// testAlert sends one sample alert so you can check the webhook works before
+// you need it for real.
+func testAlert() {
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	if cfg.SlackWebhookURL == "" {
+		fmt.Fprintln(os.Stderr, "error: BELLWETHER_SLACK_WEBHOOK_URL is not set")
+		os.Exit(1)
+	}
+
+	s := notify.NewSlack(cfg.SlackWebhookURL, 1, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	s.Start()
+	s.Notify(guard.Incident{
+		Reason:  guard.ReasonBudget,
+		Project: "test",
+		Key:     "test",
+		Detail:  "this is a test alert from bellwether test-alert",
+		Time:    time.Now(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s.Close(ctx)
+
+	if s.Sent() != 1 {
+		fmt.Fprintln(os.Stderr, "error: the alert was not delivered (see the warning above)")
+		os.Exit(1)
+	}
+	fmt.Println("test alert sent: check your Slack channel")
 }
 
 // warnUnknownBudgets catches typos: a budget for a project name that has no
@@ -118,6 +156,24 @@ func run() error {
 	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold, "loop_cooldown", cfg.LoopCooldown.String())
 
 	reg := metrics.New()
+
+	var slack *notify.Slack
+	var onIncident func(guard.Incident)
+	if cfg.SlackWebhookURL != "" {
+		slack = notify.NewSlack(cfg.SlackWebhookURL, 100, logger)
+		slack.Start()
+		onIncident = func(inc guard.Incident) { slack.Notify(inc) }
+		reg.Describe("bellwether_slack_alerts_sent", "Slack alerts delivered.")
+		reg.Describe("bellwether_slack_alerts_failed", "Slack alerts that could not be delivered.")
+		reg.Describe("bellwether_slack_alerts_dropped", "Slack alerts dropped because the queue was full.")
+		reg.Gauge("bellwether_slack_alerts_sent", slack.Sent)
+		reg.Gauge("bellwether_slack_alerts_failed", slack.Failed)
+		reg.Gauge("bellwether_slack_alerts_dropped", slack.Dropped)
+		logger.Info("slack alerts enabled")
+	} else {
+		logger.Info("slack alerts disabled (BELLWETHER_SLACK_WEBHOOK_URL not set)")
+	}
+
 	gw := gateway.New(gateway.Options{
 		Upstreams:             cfg.Upstreams,
 		Auth:                  auth.NewStore(cfg.Keys),
@@ -129,6 +185,7 @@ func run() error {
 		MaxBodyBytes:          cfg.MaxBodyBytes,
 		ResponseHeaderTimeout: cfg.UpstreamTimeout,
 		Guard:                 grd,
+		OnIncident:            onIncident,
 	})
 
 	// No WriteTimeout: streamed responses can legitimately run for minutes.
@@ -184,7 +241,10 @@ func run() error {
 	close(shuttingDown)
 	ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 	defer done()
-	_ = main.Shutdown(ctx)
+	_ = main.Shutdown(ctx) // no new calls, so no new incidents after this
+	if slack != nil {
+		slack.Close(ctx) // deliver queued alerts before exiting
+	}
 	bus.Close(ctx)
 	_ = admin.Shutdown(ctx)
 	return nil

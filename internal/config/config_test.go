@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,6 +99,30 @@ func TestBadGuardSettings(t *testing.T) {
 	} {
 		if _, err := Load(env(map[string]string{k: v})); err == nil {
 			t.Errorf("%s=%q should be rejected", k, v)
+		}
+	}
+}
+
+func TestSlackWebhook(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil || c.SlackWebhookURL != "" {
+		t.Fatalf("slack must default to off: %v %q", err, c.SlackWebhookURL)
+	}
+	c, err = Load(env(map[string]string{"BELLWETHER_SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T0/B0/xyz"}))
+	if err != nil || c.SlackWebhookURL == "" {
+		t.Fatalf("valid webhook rejected: %v", err)
+	}
+}
+
+func TestBadSlackWebhookIsRejectedWithoutEchoingIt(t *testing.T) {
+	for _, bad := range []string{"http://hooks.slack.com/services/SECRET", "not a url SECRET", "https://"} {
+		_, err := Load(env(map[string]string{"BELLWETHER_SLACK_WEBHOOK_URL": bad}))
+		if err == nil {
+			t.Errorf("%q should be rejected", bad)
+			continue
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("error message must not repeat the webhook value: %v", err)
 		}
 	}
 }

@@ -33,6 +33,10 @@ type Config struct {
 	Limits        *guard.Limits
 	LoopThreshold int           // identical calls in a row that trip the breaker; 0 = off
 	LoopCooldown  time.Duration // how long a tripped run stays blocked
+
+	// SlackWebhookURL is a secret: anyone holding it can post to the channel.
+	// Empty disables Slack alerts.
+	SlackWebhookURL string
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -102,6 +106,15 @@ func Load(getenv func(string) string) (*Config, error) {
 			return nil, errors.New("BELLWETHER_LOOP_COOLDOWN must be a duration of at least 1s, such as 5m")
 		}
 		c.LoopCooldown = d
+	}
+
+	if v := strings.TrimSpace(getenv("BELLWETHER_SLACK_WEBHOOK_URL")); v != "" {
+		u, err := url.Parse(v)
+		// The message deliberately does not repeat the value: it is a secret.
+		if err != nil || u.Scheme != "https" || u.Host == "" || strings.ContainsAny(v, " \t\r\n") {
+			return nil, errors.New("BELLWETHER_SLACK_WEBHOOK_URL must be a valid https URL")
+		}
+		c.SlackWebhookURL = v
 	}
 
 	defaults := map[string]string{
