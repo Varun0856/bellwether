@@ -120,7 +120,8 @@ func New(o Options) *Gateway {
 	g.opts.Metrics.Describe("bellwether_requests_total", "Proxied calls by provider and status class.")
 	g.opts.Metrics.Describe("bellwether_tokens_total", "Tokens observed, by provider and kind.")
 	g.opts.Metrics.Describe("bellwether_cost_micros_total", "Estimated spend in micro-USD.")
-	g.opts.Metrics.Describe("bellwether_cost_unknown_total", "Calls whose cost could not be computed (no usage or unpriced model).")
+	g.opts.Metrics.Describe("bellwether_cost_unknown_total", "Successful calls priced by the fallback estimate, or with no usage reported.")
+	g.opts.Metrics.Describe("bellwether_cost_estimated_micros_total", "Spend in micro-USD estimated with the fallback price (unlisted models).")
 	g.opts.Metrics.Describe("bellwether_events_dropped_total", "Events dropped because the queue was full.")
 	g.opts.Metrics.Describe("bellwether_auth_failures_total", "Requests rejected for a missing or invalid Bellwether key.")
 	g.opts.Metrics.Describe("bellwether_upstream_errors_total", "Calls that could not reach the provider.")
@@ -290,7 +291,9 @@ func (g *Gateway) block(w http.ResponseWriter, c *call, d guard.Decision) {
 func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 	defer func() { _ = recover() }()
 
-	cost, costKnown := g.opts.Prices.Cost(obs.usage)
+	// Exact cost for priced models. Any other model gets a deliberately high
+	// estimate, so an unlisted model can never slip past a budget.
+	cost, costKnown, haveUsage := g.opts.Prices.Estimate(obs.usage)
 
 	// Update the guard before emitting the event, so anything that waits for
 	// the event can rely on the guard already knowing about this call.
@@ -318,7 +321,7 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 		CacheRead:   obs.usage.CacheRead,
 		CacheWrite:  obs.usage.CacheWrite,
 		UsageKnown:  obs.usage.Known,
-		CostMicros:  cost,
+		CostMicros:  cost, // an estimate when CostKnown is false
 		CostKnown:   costKnown,
 		RunID:       c.runID,
 		ErrorType:   obs.errorType,
@@ -338,9 +341,13 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 		m.Add("bellwether_tokens_total", obs.usage.CacheRead, "provider", c.provider, "kind", "cache_read")
 		m.Add("bellwether_tokens_total", obs.usage.CacheWrite, "provider", c.provider, "kind", "cache_write")
 	}
-	if costKnown {
+	switch {
+	case costKnown:
 		m.Add("bellwether_cost_micros_total", cost, "provider", c.provider)
-	} else if c.status >= 200 && c.status < 300 {
+	case haveUsage:
+		m.Add("bellwether_cost_estimated_micros_total", cost, "provider", c.provider)
+		m.Add("bellwether_cost_unknown_total", 1, "provider", c.provider)
+	case c.status >= 200 && c.status < 300:
 		m.Add("bellwether_cost_unknown_total", 1, "provider", c.provider)
 	}
 }

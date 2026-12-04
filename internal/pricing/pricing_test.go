@@ -53,3 +53,47 @@ func TestOverrides(t *testing.T) {
 		t.Error("negative prices must be rejected")
 	}
 }
+
+func TestEstimateUsesExactPriceWhenKnown(t *testing.T) {
+	m, exact, ok := Default().Estimate(usage.Usage{Model: "gpt-4o-mini", Input: 1_000_000, Known: true})
+	if !ok || !exact || m != 150_000 {
+		t.Fatalf("micros=%d exact=%v ok=%v", m, exact, ok)
+	}
+}
+
+func TestEstimateFallsBackConservativelyForUnknownModels(t *testing.T) {
+	u := usage.Usage{Model: "brand-new-model", Input: 1000, Output: 1000, Known: true}
+	m, exact, ok := Default().Estimate(u)
+	if !ok || exact {
+		t.Fatalf("exact=%v ok=%v, want an inexact estimate", exact, ok)
+	}
+	if m != 1000*15+1000*75 {
+		t.Fatalf("fallback estimate = %d", m)
+	}
+	// The fallback must never be cheaper than the dearest seeded model.
+	opus, _ := Default().Cost(usage.Usage{Model: "claude-opus-4", Input: 1000, Output: 1000, Known: true})
+	if m < opus {
+		t.Fatalf("fallback %d is cheaper than claude-opus-4 %d", m, opus)
+	}
+}
+
+func TestEstimateNoUsage(t *testing.T) {
+	if _, _, ok := Default().Estimate(usage.Usage{Model: "gpt-4o"}); ok {
+		t.Fatal("no usage must report ok=false")
+	}
+}
+
+func TestFallbackOverride(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "p.json")
+	os.WriteFile(f, []byte(`{"_fallback":{"input":1,"output":2}}`), 0o600)
+	tbl := Default()
+	if err := tbl.LoadOverrides(f); err != nil {
+		t.Fatal(err)
+	}
+	if m, exact, _ := tbl.Estimate(usage.Usage{Model: "unlisted", Input: 10, Output: 10, Known: true}); exact || m != 30 {
+		t.Fatalf("override not applied: %d exact=%v", m, exact)
+	}
+	if _, ok := tbl.Cost(usage.Usage{Model: "_fallback", Input: 1, Known: true}); ok {
+		t.Fatal("_fallback must not become a model price")
+	}
+}

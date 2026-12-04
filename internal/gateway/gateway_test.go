@@ -413,3 +413,31 @@ func TestNoGuardMeansNoBlocking(t *testing.T) {
 		}
 	}
 }
+
+func TestUnpricedModelStillCountsAgainstBudget(t *testing.T) {
+	var calls atomic.Int64
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"mystery-model-9","usage":{"prompt_tokens":1000,"completion_tokens":1000}}`)
+	})
+	// The fallback estimate is 1000*15 + 1000*75 = 90,000 micro-USD.
+	// The budget is 50 micro-USD, so one such call must exhaust it.
+	limits, _ := guard.ParseLimits("0.00005", "")
+	e := setupWith(t, upstream, false, guard.New(guard.Options{Limits: limits}), nil)
+
+	drain(e.do(t, "POST", "/openai/v1/chat/completions", "{}", nil))
+	ev := e.sink.wait(t, 1)[0]
+	if ev.CostKnown || ev.CostMicros != 90_000 {
+		t.Fatalf("unpriced call should carry the fallback estimate: %+v", ev)
+	}
+
+	resp := e.do(t, "POST", "/openai/v1/chat/completions", "{}", nil)
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("an unpriced model must not bypass the budget, got %d", resp.StatusCode)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream saw %d calls, want 1", calls.Load())
+	}
+}
