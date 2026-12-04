@@ -57,10 +57,19 @@ func TestMigrateIsRepeatable(t *testing.T) {
 			t.Fatalf("migrate run %d: %v", i+2, err)
 		}
 	}
+
+	// Running Migrate again must not add rows: expect exactly one row per
+	// migration file, however many there are.
+	files, err := migrationFiles.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var n int
-	s.db.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n)
-	if n != 1 {
-		t.Fatalf("schema_migrations has %d rows, want 1", n)
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != len(files) {
+		t.Fatalf("schema_migrations has %d rows, want %d (one per migration file)", n, len(files))
 	}
 }
 
@@ -159,5 +168,80 @@ func TestVersionOf(t *testing.T) {
 		if _, err := versionOf(bad); err == nil {
 			t.Errorf("%q should be rejected", bad)
 		}
+	}
+}
+
+func TestIncidentLifecycle(t *testing.T) {
+	s, ctx := fresh(t)
+	if _, err := s.db.ExecContext(ctx, `TRUNCATE incidents`); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	id, err := s.InsertIncident(ctx, Incident{
+		Time: at, Project: "p", RunKey: "p/r1", Reason: "loop_detected", Detail: "10 identical calls",
+	})
+	if err != nil || id < 1 {
+		t.Fatalf("insert: id=%d err=%v", id, err)
+	}
+
+	got, err := s.GetIncident(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Project != "p" || got.RunKey != "p/r1" || got.Reason != "loop_detected" ||
+		got.Postmortem != "" || got.PostmortemAt != nil || !got.Time.Equal(at) {
+		t.Fatalf("unexpected incident: %+v", got)
+	}
+
+	if err := s.SetPostmortem(ctx, id, "It looped."); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetIncident(ctx, id)
+	if got.Postmortem != "It looped." || got.PostmortemAt == nil {
+		t.Fatalf("postmortem not saved: %+v", got)
+	}
+	if err := s.SetPostmortem(ctx, id+1000, "x"); err == nil {
+		t.Fatal("updating a missing incident must fail")
+	}
+}
+
+func TestRecentEvents(t *testing.T) {
+	s, ctx := fresh(t)
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	mk := func(id, run string, min int) events.Event {
+		e := ev(id, "p", base.Add(time.Duration(min)*time.Minute), 1)
+		e.RunID = run
+		return e
+	}
+	err := s.InsertEvents(ctx, []events.Event{
+		mk("e1", "r1", 1), mk("e2", "r1", 2), mk("e3", "r2", 3), mk("e4", "r1", 4), mk("e5", "r1", 5),
+		ev("other", "q", base.Add(time.Minute), 1), // different project
+		mk("ancient", "r1", -600),                  // before since
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(evs []events.Event) string {
+		out := ""
+		for _, e := range evs {
+			out += e.ID + " "
+		}
+		return out
+	}
+
+	// One run, oldest first.
+	got, err := s.RecentEvents(ctx, "p", "r1", base, 100)
+	if err != nil || ids(got) != "e1 e2 e4 e5 " {
+		t.Fatalf("run r1: %q %v", ids(got), err)
+	}
+	// No run id: the whole project.
+	got, _ = s.RecentEvents(ctx, "p", "", base, 100)
+	if ids(got) != "e1 e2 e3 e4 e5 " {
+		t.Fatalf("project: %q", ids(got))
+	}
+	// The limit keeps the latest events, still oldest first.
+	got, _ = s.RecentEvents(ctx, "p", "r1", base, 2)
+	if ids(got) != "e4 e5 " {
+		t.Fatalf("limit: %q", ids(got))
 	}
 }
