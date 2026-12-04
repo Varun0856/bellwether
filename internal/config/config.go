@@ -37,6 +37,14 @@ type Config struct {
 	// SlackWebhookURL is a secret: anyone holding it can post to the channel.
 	// Empty disables Slack alerts.
 	SlackWebhookURL string
+
+	// DatabaseURL is a secret (it contains the password). Empty disables
+	// persistence: the gateway still works, but history and budgets are lost
+	// on restart.
+	DatabaseURL string
+	// RequireDatabase makes the gateway refuse to start when the database is
+	// unreachable, instead of starting without persistence.
+	RequireDatabase bool
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -115,6 +123,20 @@ func Load(getenv func(string) string) (*Config, error) {
 			return nil, errors.New("BELLWETHER_SLACK_WEBHOOK_URL must be a valid https URL")
 		}
 		c.SlackWebhookURL = v
+	}
+
+	if v := strings.TrimSpace(getenv("BELLWETHER_DATABASE_URL")); v != "" {
+		// Not echoed in the error: it contains the password.
+		if !strings.HasPrefix(v, "postgres://") && !strings.HasPrefix(v, "postgresql://") {
+			return nil, errors.New("BELLWETHER_DATABASE_URL must start with postgres:// or postgresql://")
+		}
+		c.DatabaseURL = v
+	}
+	if c.RequireDatabase, err = boolean(getenv, "BELLWETHER_REQUIRE_DATABASE"); err != nil {
+		return nil, err
+	}
+	if c.RequireDatabase && c.DatabaseURL == "" {
+		return nil, errors.New("BELLWETHER_REQUIRE_DATABASE is set but BELLWETHER_DATABASE_URL is empty")
 	}
 
 	defaults := map[string]string{

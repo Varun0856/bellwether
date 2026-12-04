@@ -25,6 +25,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/metrics"
 	"github.com/Varun0856/bellwether/internal/notify"
 	"github.com/Varun0856/bellwether/internal/pricing"
+	"github.com/Varun0856/bellwether/internal/store"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -114,6 +115,57 @@ func warnUnknownBudgets(logger *slog.Logger, cfg *config.Config) {
 	}
 }
 
+// connectStore opens the database and applies migrations.
+//
+// A database problem must never stop agent traffic, so by default a failure
+// here is logged and the gateway starts without persistence (nil store, nil
+// error). Only when the operator sets BELLWETHER_REQUIRE_DATABASE does it
+// return an error, and then the gateway refuses to start.
+func connectStore(cfg *config.Config, logger *slog.Logger) (*store.Store, error) {
+	if cfg.DatabaseURL == "" {
+		logger.Info("persistence disabled (BELLWETHER_DATABASE_URL not set): history and budgets are lost on restart")
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	st, err := store.Open(ctx, cfg.DatabaseURL)
+	if err == nil {
+		if err = st.Migrate(ctx); err != nil {
+			_ = st.Close()
+			st = nil
+		}
+	}
+	if err != nil {
+		if cfg.RequireDatabase {
+			return nil, fmt.Errorf("database: %w", err)
+		}
+		logger.Error("database unavailable: running WITHOUT persistence, budgets start from zero",
+			"error", err.Error())
+		return nil, nil
+	}
+	logger.Info("database connected, migrations applied")
+	return st, nil
+}
+
+// restoreSpend reloads today's spend so a restart does not reset budgets.
+func restoreSpend(st *store.Store, grd *guard.Guard, logger *slog.Logger) {
+	if st == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	spent, err := st.SpendSince(ctx, grd.TodayStart())
+	if err != nil {
+		logger.Error("could not restore today's spend: budgets start from zero", "error", err.Error())
+		return
+	}
+	grd.Restore(spent)
+	logger.Info("restored today's spend", "projects", len(spent))
+}
+
 func run() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(logger)
@@ -141,10 +193,38 @@ func run() error {
 		}
 	}
 
+	reg := metrics.New()
+
+	// Persistence: events go to Postgres through a background writer.
+	st, err := connectStore(cfg, logger)
+	if err != nil {
+		return err
+	}
 	var sinks []events.Sink
 	if cfg.EventsLog {
 		sinks = append(sinks, events.NewJSONLSink(os.Stdout))
 	}
+	var writer *store.Writer
+	if st != nil {
+		writer = store.NewWriter(st, store.WriterOptions{}, logger)
+		writer.Start()
+		sinks = append(sinks, writer)
+		reg.Describe("bellwether_db_events_written", "Events saved to the database.")
+		reg.Describe("bellwether_db_events_failed", "Events lost because the database kept failing.")
+		reg.Describe("bellwether_db_events_dropped", "Events lost because the database writer's buffer was full.")
+		reg.Gauge("bellwether_db_events_written", writer.Written)
+		reg.Gauge("bellwether_db_events_failed", writer.Failed)
+		reg.Gauge("bellwether_db_events_dropped", writer.Dropped)
+	}
+	if cfg.DatabaseURL != "" {
+		up := int64(0)
+		if st != nil {
+			up = 1
+		}
+		reg.Describe("bellwether_database_up", "1 if the database was connected at startup.")
+		reg.Gauge("bellwether_database_up", func() int64 { return up })
+	}
+
 	bus := events.NewBus(cfg.EventBuffer, sinks...)
 	bus.Start()
 
@@ -153,9 +233,8 @@ func run() error {
 		LoopThreshold: cfg.LoopThreshold,
 		Cooldown:      cfg.LoopCooldown,
 	})
+	restoreSpend(st, grd, logger) // before any traffic is accepted
 	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold, "loop_cooldown", cfg.LoopCooldown.String())
-
-	reg := metrics.New()
 
 	var slack *notify.Slack
 	var onIncident func(guard.Incident)
@@ -237,15 +316,23 @@ func run() error {
 	case <-stop.Done():
 	}
 
+	// Shut down in the order data flows, so nothing is lost on the way:
+	// stop calls -> alerts -> event queue -> database writer -> database.
 	logger.Info("shutting down: finishing in-flight calls")
 	close(shuttingDown)
 	ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 	defer done()
-	_ = main.Shutdown(ctx) // no new calls, so no new incidents after this
+	_ = main.Shutdown(ctx) // no new calls, so no new incidents or events after this
 	if slack != nil {
-		slack.Close(ctx) // deliver queued alerts before exiting
+		slack.Close(ctx)
 	}
 	bus.Close(ctx)
+	if writer != nil {
+		writer.Close(ctx)
+	}
+	if st != nil {
+		_ = st.Close()
+	}
 	_ = admin.Shutdown(ctx)
 	return nil
 }
