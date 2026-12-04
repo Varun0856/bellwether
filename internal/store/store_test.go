@@ -245,3 +245,73 @@ func TestRecentEvents(t *testing.T) {
 		t.Fatalf("limit: %q", ids(got))
 	}
 }
+
+func TestListIncidents(t *testing.T) {
+	s, ctx := fresh(t)
+	if _, err := s.db.ExecContext(ctx, `TRUNCATE incidents`); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	for i, p := range []string{"a", "b", "a"} {
+		_, err := s.InsertIncident(ctx, Incident{
+			Time: base.Add(time.Duration(i) * time.Minute), Project: p, RunKey: p + "/r", Reason: "loop_detected",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := s.ListIncidents(ctx, "", 10)
+	if err != nil || len(all) != 3 || all[0].Project != "a" || !all[0].Time.Equal(base.Add(2*time.Minute)) {
+		t.Fatalf("all: %+v %v", all, err)
+	}
+	onlyA, _ := s.ListIncidents(ctx, "a", 10)
+	if len(onlyA) != 2 || onlyA[0].Project != "a" || onlyA[1].Project != "a" {
+		t.Fatalf("project filter: %+v", onlyA)
+	}
+	limited, _ := s.ListIncidents(ctx, "", 1)
+	if len(limited) != 1 {
+		t.Fatalf("limit: %d", len(limited))
+	}
+}
+
+func TestDailyUsage(t *testing.T) {
+	s, ctx := fresh(t)
+	day := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	mk := func(id, project string, at time.Time, status int, errType string, cost int64, costKnown bool) events.Event {
+		e := ev(id, project, at, cost)
+		e.Status, e.ErrorType, e.CostKnown = status, errType, costKnown
+		e.UsageKnown = status < 400 // failed calls report no usage
+		return e
+	}
+	err := s.InsertEvents(ctx, []events.Event{
+		mk("old", "a", day.Add(-time.Hour), 200, "", 999, true), // before since
+		mk("a1", "a", day.Add(time.Hour), 200, "", 100, true),
+		mk("a2", "a", day.Add(2*time.Hour), 200, "", 50, false), // estimated
+		mk("a3", "a", day.Add(3*time.Hour), 500, "server_error", 0, false),
+		mk("a4", "a", day.Add(4*time.Hour), 429, "bellwether_budget_exceeded", 0, false),
+		mk("a5", "a", day.Add(30*time.Hour), 200, "", 7, true), // next day
+		mk("b1", "b", day.Add(time.Hour), 200, "", 5, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := s.DailyUsage(ctx, "", day)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("rows: %+v %v", all, err)
+	}
+	// Newest day first, then project name.
+	if all[0].Day != "2026-12-05" || all[0].Project != "a" || all[0].Calls != 1 || all[0].CostMicros != 7 {
+		t.Fatalf("first row: %+v", all[0])
+	}
+	a := all[1]
+	if a.Day != "2026-12-04" || a.Project != "a" || a.Calls != 4 || a.CostMicros != 150 ||
+		a.BlockedCalls != 1 || a.ErrorCalls != 1 || a.EstimatedCalls != 1 ||
+		a.InputTokens != 40 || a.OutputTokens != 20 {
+		t.Fatalf("project a: %+v", a)
+	}
+	onlyB, _ := s.DailyUsage(ctx, "b", day)
+	if len(onlyB) != 1 || onlyB[0].Project != "b" {
+		t.Fatalf("project filter: %+v", onlyB)
+	}
+}
