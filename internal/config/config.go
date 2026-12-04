@@ -8,12 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Varun0856/bellwether/internal/guard"
 )
+
+// modelName is deliberately strict: the name goes straight into an API request.
+var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // Config is the full gateway configuration.
 type Config struct {
@@ -45,6 +49,11 @@ type Config struct {
 	// RequireDatabase makes the gateway refuse to start when the database is
 	// unreachable, instead of starting without persistence.
 	RequireDatabase bool
+	// AnthropicAPIKey is a secret: the operator's own key, used only to write
+	// postmortems. Empty disables them (incidents are still saved).
+	AnthropicAPIKey string
+	// PostmortemModel is the model that writes postmortems.
+	PostmortemModel string
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -60,6 +69,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		EventsLog:       str(getenv, "BELLWETHER_EVENTS_LOG", "stdout") != "off",
 		LoopThreshold:   10,
 		LoopCooldown:    5 * time.Minute,
+		PostmortemModel: "claude-sonnet-5-5",
 	}
 
 	var err error
@@ -137,6 +147,20 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 	if c.RequireDatabase && c.DatabaseURL == "" {
 		return nil, errors.New("BELLWETHER_REQUIRE_DATABASE is set but BELLWETHER_DATABASE_URL is empty")
+	}
+
+	if v := strings.TrimSpace(getenv("BELLWETHER_ANTHROPIC_API_KEY")); v != "" {
+		// Not echoed in the error: it is a secret.
+		if strings.ContainsAny(v, " \t\r\n") {
+			return nil, errors.New("BELLWETHER_ANTHROPIC_API_KEY must not contain spaces or line breaks")
+		}
+		c.AnthropicAPIKey = v
+	}
+	if v := strings.TrimSpace(getenv("BELLWETHER_POSTMORTEM_MODEL")); v != "" {
+		if !modelName.MatchString(v) {
+			return nil, errors.New("BELLWETHER_POSTMORTEM_MODEL must be a model name such as claude-sonnet-5-5")
+		}
+		c.PostmortemModel = v
 	}
 
 	defaults := map[string]string{

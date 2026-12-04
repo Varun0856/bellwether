@@ -20,10 +20,12 @@ import (
 	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/config"
 	"github.com/Varun0856/bellwether/internal/events"
+	"github.com/Varun0856/bellwether/internal/explain"
 	"github.com/Varun0856/bellwether/internal/gateway"
 	"github.com/Varun0856/bellwether/internal/guard"
 	"github.com/Varun0856/bellwether/internal/metrics"
 	"github.com/Varun0856/bellwether/internal/notify"
+	"github.com/Varun0856/bellwether/internal/postmortem"
 	"github.com/Varun0856/bellwether/internal/pricing"
 	"github.com/Varun0856/bellwether/internal/store"
 )
@@ -237,20 +239,64 @@ func run() error {
 	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold, "loop_cooldown", cfg.LoopCooldown.String())
 
 	var slack *notify.Slack
-	var onIncident func(guard.Incident)
 	if cfg.SlackWebhookURL != "" {
 		slack = notify.NewSlack(cfg.SlackWebhookURL, 100, logger)
 		slack.Start()
-		onIncident = func(inc guard.Incident) { slack.Notify(inc) }
-		reg.Describe("bellwether_slack_alerts_sent", "Slack alerts delivered.")
-		reg.Describe("bellwether_slack_alerts_failed", "Slack alerts that could not be delivered.")
-		reg.Describe("bellwether_slack_alerts_dropped", "Slack alerts dropped because the queue was full.")
+		reg.Describe("bellwether_slack_alerts_sent", "Slack messages delivered.")
+		reg.Describe("bellwether_slack_alerts_failed", "Slack messages that could not be delivered.")
+		reg.Describe("bellwether_slack_alerts_dropped", "Slack messages dropped because the queue was full.")
 		reg.Gauge("bellwether_slack_alerts_sent", slack.Sent)
 		reg.Gauge("bellwether_slack_alerts_failed", slack.Failed)
 		reg.Gauge("bellwether_slack_alerts_dropped", slack.Dropped)
 		logger.Info("slack alerts enabled")
 	} else {
 		logger.Info("slack alerts disabled (BELLWETHER_SLACK_WEBHOOK_URL not set)")
+	}
+
+	// Explain: save every incident and, when an Anthropic key is set, write a
+	// postmortem. Needs the database, because it reads the run's recorded calls.
+	var explainer *explain.Worker
+	if st != nil {
+		// Leave author as a nil interface when there is no key. Assigning a nil
+		// *postmortem.Claude would make it a non-nil interface holding nil.
+		var author explain.Author
+		if cfg.AnthropicAPIKey != "" {
+			author = postmortem.NewClaude(cfg.AnthropicAPIKey, cfg.PostmortemModel)
+		}
+		var post func(guard.Incident, string) bool
+		if slack != nil {
+			post = slack.NotifyPostmortem
+		}
+		explainer = explain.New(st, author, post, explain.Options{}, logger)
+		explainer.Start()
+		reg.Describe("bellwether_incidents_processed", "Incidents saved by the explain worker.")
+		reg.Describe("bellwether_postmortems_written", "Postmortems written.")
+		reg.Describe("bellwether_postmortems_failed", "Postmortems that could not be written.")
+		reg.Describe("bellwether_incidents_dropped", "Incidents dropped because the explain queue was full.")
+		reg.Gauge("bellwether_incidents_processed", explainer.Processed)
+		reg.Gauge("bellwether_postmortems_written", explainer.Postmortems)
+		reg.Gauge("bellwether_postmortems_failed", explainer.Failed)
+		reg.Gauge("bellwether_incidents_dropped", explainer.Dropped)
+		if author != nil {
+			logger.Info("postmortems enabled", "model", cfg.PostmortemModel)
+		} else {
+			logger.Info("postmortems disabled (BELLWETHER_ANTHROPIC_API_KEY not set): incidents are still saved")
+		}
+	} else if cfg.AnthropicAPIKey != "" {
+		logger.Warn("postmortems need the database: BELLWETHER_ANTHROPIC_API_KEY is ignored")
+	}
+
+	// The instant alert goes out first; the postmortem follows when it is ready.
+	var onIncident func(guard.Incident)
+	if slack != nil || explainer != nil {
+		onIncident = func(inc guard.Incident) {
+			if slack != nil {
+				slack.Notify(inc)
+			}
+			if explainer != nil {
+				explainer.Submit(inc)
+			}
+		}
 	}
 
 	gw := gateway.New(gateway.Options{
@@ -317,18 +363,22 @@ func run() error {
 	}
 
 	// Shut down in the order data flows, so nothing is lost on the way:
-	// stop calls -> alerts -> event queue -> database writer -> database.
+	// stop calls -> event queue -> database writer -> explain worker (reads the
+	// saved events) -> Slack (carries its last messages) -> database.
 	logger.Info("shutting down: finishing in-flight calls")
 	close(shuttingDown)
 	ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 	defer done()
 	_ = main.Shutdown(ctx) // no new calls, so no new incidents or events after this
-	if slack != nil {
-		slack.Close(ctx)
-	}
 	bus.Close(ctx)
 	if writer != nil {
 		writer.Close(ctx)
+	}
+	if explainer != nil {
+		explainer.Close(ctx)
+	}
+	if slack != nil {
+		slack.Close(ctx)
 	}
 	if st != nil {
 		_ = st.Close()

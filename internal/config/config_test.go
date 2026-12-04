@@ -126,3 +126,32 @@ func TestBadSlackWebhookIsRejectedWithoutEchoingIt(t *testing.T) {
 		}
 	}
 }
+
+func TestPostmortemSettings(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil || c.AnthropicAPIKey != "" || c.PostmortemModel != "claude-sonnet-5-5" {
+		t.Fatalf("defaults wrong: %+v %v", c, err)
+	}
+	c, err = Load(env(map[string]string{
+		"BELLWETHER_ANTHROPIC_API_KEY": "sk-ant-test",
+		"BELLWETHER_POSTMORTEM_MODEL":  "claude-opus-5-5",
+	}))
+	if err != nil || c.AnthropicAPIKey != "sk-ant-test" || c.PostmortemModel != "claude-opus-5-5" {
+		t.Fatalf("valid settings rejected: %v", err)
+	}
+}
+
+func TestBadPostmortemSettings(t *testing.T) {
+	_, err := Load(env(map[string]string{"BELLWETHER_ANTHROPIC_API_KEY": "sk-ant-SECRET with space"}))
+	if err == nil {
+		t.Fatal("a key containing spaces must be rejected")
+	}
+	if strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("error must not repeat the key: %v", err)
+	}
+	for _, bad := range []string{"has space", "bad/model", "-leading", strings.Repeat("a", 65)} {
+		if _, err := Load(env(map[string]string{"BELLWETHER_POSTMORTEM_MODEL": bad})); err == nil {
+			t.Errorf("model %q should be rejected", bad)
+		}
+	}
+}

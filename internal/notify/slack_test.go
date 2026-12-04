@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -62,6 +61,41 @@ func TestDeliversFormattedMessage(t *testing.T) {
 	}
 	if s.Sent() != 1 {
 		t.Fatalf("sent = %d", s.Sent())
+	}
+}
+
+func TestPostmortemIsDeliveredAsFollowUp(t *testing.T) {
+	var texts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p map[string]string
+		json.NewDecoder(r.Body).Decode(&p)
+		texts = append(texts, p["text"])
+	}))
+	defer srv.Close()
+
+	s := started(t, srv.URL, nil)
+	s.Notify(testIncident)
+	s.NotifyPostmortem(testIncident, "*What happened* it spent a lot. <!channel> & more")
+	closeAndWait(s)
+
+	if len(texts) != 2 || !strings.Contains(texts[0], "Daily budget reached") {
+		t.Fatalf("alert must come first: %v", texts)
+	}
+	pm := texts[1]
+	for _, want := range []string{"postmortem", "varun0856", "*What happened* it spent a lot."} {
+		if !strings.Contains(pm, want) {
+			t.Errorf("postmortem message missing %q:\n%s", want, pm)
+		}
+	}
+	if strings.Contains(pm, "<!channel>") || strings.Contains(pm, "& more") {
+		t.Errorf("model text must be escaped so it cannot ping a channel:\n%s", pm)
+	}
+}
+
+func TestPostmortemIsTruncated(t *testing.T) {
+	msg := FormatPostmortem(testIncident, strings.Repeat("a", 10000))
+	if len(msg) > maxPostmortemChars+300 || !strings.HasSuffix(msg, "...") {
+		t.Fatalf("unexpected length %d", len(msg))
 	}
 }
 
@@ -149,8 +183,8 @@ func TestCloseDrainsQueue(t *testing.T) {
 	if calls.Load() != 5 {
 		t.Fatalf("delivered %d of 5", calls.Load())
 	}
-	if s.Notify(testIncident) {
-		t.Fatal("Notify after Close must be rejected, not panic")
+	if s.Notify(testIncident) || s.NotifyPostmortem(testIncident, "x") {
+		t.Fatal("sending after Close must be rejected, not panic")
 	}
 }
 
@@ -195,5 +229,3 @@ func TestLoopMessage(t *testing.T) {
 		t.Fatalf("unexpected loop message:\n%s", msg)
 	}
 }
-
-var _ = io.Discard // keep the io import in case tests grow
