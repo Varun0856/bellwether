@@ -1,18 +1,26 @@
 name: ci
+
 on:
   push:
     branches: [main]
   pull_request:
 
+# A newer push to the same branch makes older runs pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
+env:
+  GIT_DEFAULT_HASH: sha256   # this repository uses SHA-256 object ids; checkout assumes SHA-1
+
 jobs:
   test:
+    name: test
     runs-on: ubuntu-latest
-    env:
-      GIT_DEFAULT_HASH: sha256   # checkout assumes SHA-1 unless told otherwise
-      BELLWETHER_TEST_DATABASE_URL: postgres://bellwether:ci-only@localhost:5432/bellwether?sslmode=disable
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine
@@ -20,32 +28,91 @@ jobs:
           POSTGRES_USER: bellwether
           POSTGRES_PASSWORD: ci-only
           POSTGRES_DB: bellwether
-        ports:
-          - 5432:5432
+        ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U bellwether"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+    env:
+      BELLWETHER_TEST_DATABASE_URL: postgres://bellwether:ci-only@localhost:5432/bellwether?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.1"
-      - name: Format
-        run: test -z "$(gofmt -l .)"
+          go-version-file: go.mod
+      - name: Formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "Run gofmt -w on:"; echo "$unformatted"; exit 1; fi
+      - name: Dependencies are tidy and verified
+        run: |
+          go mod tidy -diff
+          go mod verify
       - name: Vet
         run: go vet ./...
-      - name: Test (race detector, with Postgres)
-        run: go test -race -count=1 ./...
-      - name: Build
-        run: go build ./...
-  docker:
+      - name: Tests (race detector, real Postgres)
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - name: Coverage summary
+        run: go tool cover -func=coverage.out | tail -n 1
+
+  analyze:
+    name: static analysis
     runs-on: ubuntu-latest
-    needs: test
-    env:
-      GIT_DEFAULT_HASH: sha256
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Build image
-        run: docker build -t bellwether:ci .
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: Known vulnerabilities in dependencies and the standard library
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  container:
+    name: container smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compose files are valid
+        run: |
+          docker compose config -q
+          docker compose --profile app config -q
+          docker compose --profile demo config -q
+      - name: Build the image
+        run: docker build --build-arg VERSION=ci -t bellwether:ci .
+      - name: Run the demo in the hardened container
+        # Same restrictions as production: read-only filesystem, no capabilities.
+        run: |
+          docker run -d --name bw --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -p 127.0.0.1:9090:9090 bellwether:ci demo
+      - name: Container becomes healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' bw)
+            echo "health: $status"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 2
+          done
+          exit 1
+      - name: The demo agents trigger a loop incident and a budget incident
+        run: |
+          for i in $(seq 1 60); do
+            metrics=$(curl -fsS http://127.0.0.1:9090/metrics || true)
+            if echo "$metrics" | grep -q 'bellwether_incidents_total{reason="loop_detected"} 1' &&
+               echo "$metrics" | grep -q 'bellwether_incidents_total{reason="budget_exceeded"} 1'; then
+              echo "both incidents raised"
+              echo "$metrics" | grep -E 'auth_failures_total [0-9]|blocked_total\{|incidents_total\{'
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "incidents did not appear in time"
+          echo "$metrics" | grep bellwether_ || true
+          exit 1
+      - name: Container logs
+        if: failure()
+        run: docker logs bw
