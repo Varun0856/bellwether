@@ -12,6 +12,8 @@ type Reason string
 const (
 	ReasonBudget Reason = "budget_exceeded"
 	ReasonLoop   Reason = "loop_detected"
+	// ReasonConcurrency is a refusal only: it never raises an incident.
+	ReasonConcurrency Reason = "concurrency_limit"
 )
 
 // Decision is the answer to "may this call go ahead?".
@@ -39,6 +41,9 @@ type Options struct {
 	LoopThreshold int
 	// Cooldown is how long a tripped run stays blocked.
 	Cooldown time.Duration
+	// MaxConcurrent is how many calls one project may have in flight at once.
+	// Zero means no cap.
+	MaxConcurrent int
 }
 
 // RunKey identifies what the detector and breaker track: one run when the
@@ -58,6 +63,7 @@ type Guard struct {
 	detector  *Detector
 	threshold int
 	cooldown  time.Duration
+	slots     *slots
 
 	mu      sync.Mutex // protects tripped
 	tripped map[string]time.Time
@@ -75,7 +81,12 @@ func newGuard(o Options, now func() time.Time) *Guard {
 	if o.Cooldown <= 0 {
 		o.Cooldown = 5 * time.Minute
 	}
+	var sl *slots
+	if o.MaxConcurrent > 0 {
+		sl = newSlots(o.MaxConcurrent)
+	}
 	return &Guard{
+		slots:     sl,
 		now:       now,
 		limits:    o.Limits,
 		ledger:    newLedger(now),

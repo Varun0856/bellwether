@@ -60,6 +60,9 @@ type Config struct {
 	APIListen string
 	// APIAllowedOrigin is the one browser origin allowed to call the API.
 	APIAllowedOrigin string
+	// MaxConcurrent is how many calls one project may have in flight at once.
+	// Zero means no cap.
+	MaxConcurrent int
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -186,6 +189,14 @@ func Load(getenv func(string) string) (*Config, error) {
 			return nil, errors.New("BELLWETHER_POSTMORTEM_MODEL must be a model name such as claude-sonnet-5-5")
 		}
 		c.PostmortemModel = v
+	}
+
+	if v := getenv("BELLWETHER_MAX_CONCURRENT"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 0 || n > 100000 {
+			return nil, errors.New("BELLWETHER_MAX_CONCURRENT must be 0 (no cap) or a whole number up to 100000")
+		}
+		c.MaxConcurrent = n
 	}
 
 	defaults := map[string]string{

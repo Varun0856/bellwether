@@ -237,6 +237,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.block(w, c, d)
 			return
 		}
+		// Hold a slot until the response has been fully sent, streams included:
+		// ReverseProxy.ServeHTTP only returns once the body has been copied.
+		end, d := g.opts.Guard.Begin(project)
+		if !d.Allowed {
+			g.block(w, c, d)
+			return
+		}
+		defer end()
 	}
 
 	g.inflight.Add(1)
@@ -263,6 +271,8 @@ func (g *Gateway) block(w http.ResponseWriter, c *call, d guard.Decision) {
 	switch d.Reason {
 	case guard.ReasonBudget:
 		msg = "The daily budget for this project is used up. Calls resume at 00:00 UTC."
+	case guard.ReasonConcurrency:
+		msg = "This project has too many calls in flight at once. Retry in a moment."
 	default:
 		msg = fmt.Sprintf("This run was paused because it repeated the same call many times in a row. It resumes in about %d seconds.", secs)
 	}

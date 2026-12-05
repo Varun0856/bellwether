@@ -235,10 +235,11 @@ func run() error {
 		Limits:        cfg.Limits,
 		LoopThreshold: cfg.LoopThreshold,
 		Cooldown:      cfg.LoopCooldown,
+		MaxConcurrent: cfg.MaxConcurrent,
 	})
 	restoreSpend(st, grd, logger) // before any traffic is accepted
-	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold, "loop_cooldown", cfg.LoopCooldown.String())
-
+	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold,
+		"loop_cooldown", cfg.LoopCooldown.String(), "max_concurrent", cfg.MaxConcurrent)
 	var slack *notify.Slack
 	if cfg.SlackWebhookURL != "" {
 		slack = notify.NewSlack(cfg.SlackWebhookURL, 100, logger)

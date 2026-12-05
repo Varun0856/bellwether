@@ -198,3 +198,19 @@ func TestAPIWithAuthDisabledMustBeLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxConcurrent(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil || c.MaxConcurrent != 0 {
+		t.Fatalf("must default to no cap: %v %d", err, c.MaxConcurrent)
+	}
+	c, err = Load(env(map[string]string{"BELLWETHER_MAX_CONCURRENT": "32"}))
+	if err != nil || c.MaxConcurrent != 32 {
+		t.Fatalf("valid cap rejected: %v", err)
+	}
+	for _, bad := range []string{"-1", "abc", "1.5", "100001"} {
+		if _, err := Load(env(map[string]string{"BELLWETHER_MAX_CONCURRENT": bad})); err == nil {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+}
