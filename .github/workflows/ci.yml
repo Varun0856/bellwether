@@ -40,7 +40,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.11'
+          cache: true
       - name: Formatting
         run: |
           unformatted=$(gofmt -l .)
@@ -64,7 +65,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.11'
+          cache: true
+      - name: Verify Go version
+        run: |
+          go version
+          go env GOVERSION
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
       - name: Known vulnerabilities in dependencies and the standard library
@@ -74,7 +80,6 @@ jobs:
     name: container smoke test
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    
     env:
       POSTGRES_PASSWORD: ci-only-test-password
     steps:
