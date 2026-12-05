@@ -1,6 +1,6 @@
 module github.com/Varun0856/bellwether
 
-go 1.26.1
+go 1.26.11
 
 require github.com/jackc/pgx/v5 v5.13.0
 
