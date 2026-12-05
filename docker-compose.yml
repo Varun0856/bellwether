@@ -1,14 +1,54 @@
-# Local development database. The password is for local use only:
-# production credentials come from the environment, never from this file.
+# Bellwether with its database.
+#
+#   docker compose up -d                        just Postgres (for local development)
+#   docker compose --profile demo up --build    full demo with fake traffic, no keys needed
+#   docker compose --profile app up --build -d  the real gateway, configured from .env
+#
+# Every port is published to 127.0.0.1 only. Put a reverse proxy with TLS in
+# front of 8080 (see docs/deploy.md); never publish 9090 or 9091 to the internet.
+x-bellwether: &bellwether
+  build:
+    context: .
+    args:
+      VERSION: ${BELLWETHER_VERSION:-dev}
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ports:
+    - "127.0.0.1:8080:8080"   # gateway
+    - "127.0.0.1:9090:9090"   # health and metrics
+    - "127.0.0.1:9091:9091"   # read-only API
+  environment: &env
+    BELLWETHER_LISTEN: 0.0.0.0:8080
+    BELLWETHER_API_LISTEN: 0.0.0.0:9091
+    # Inside the compose network the database is reachable as "postgres".
+    # Use a URL-safe POSTGRES_PASSWORD (letters and digits).
+    BELLWETHER_DATABASE_URL: postgres://bellwether:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/bellwether?sslmode=disable
+    BELLWETHER_KEYS: ${BELLWETHER_KEYS:-}
+    BELLWETHER_READ_KEYS: ${BELLWETHER_READ_KEYS:-}
+    BELLWETHER_DAILY_BUDGET_USD: ${BELLWETHER_DAILY_BUDGET_USD:-}
+    BELLWETHER_PROJECT_BUDGETS_USD: ${BELLWETHER_PROJECT_BUDGETS_USD:-}
+    BELLWETHER_LOOP_THRESHOLD: ${BELLWETHER_LOOP_THRESHOLD:-}
+    BELLWETHER_LOOP_COOLDOWN: ${BELLWETHER_LOOP_COOLDOWN:-}
+    BELLWETHER_MAX_CONCURRENT: ${BELLWETHER_MAX_CONCURRENT:-}
+    BELLWETHER_SLACK_WEBHOOK_URL: ${BELLWETHER_SLACK_WEBHOOK_URL:-}
+    BELLWETHER_ANTHROPIC_API_KEY: ${BELLWETHER_ANTHROPIC_API_KEY:-}
+    BELLWETHER_POSTMORTEM_MODEL: ${BELLWETHER_POSTMORTEM_MODEL:-}
+    BELLWETHER_API_ALLOWED_ORIGIN: ${BELLWETHER_API_ALLOWED_ORIGIN:-}
+
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: bellwether
-      POSTGRES_PASSWORD: dev-only-change-me
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-only-change-me}
       POSTGRES_DB: bellwether
-    ports:
-      - "127.0.0.1:5433:5432"   # reachable from this machine only
+      # reachable from this machine only
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -16,6 +56,15 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  bellwether:
+    <<: *bellwether
+    profiles: ["app"]
+
+  demo:
+    <<: *bellwether
+    profiles: ["demo"]
+    command: ["demo"]
 
 volumes:
   pgdata:
