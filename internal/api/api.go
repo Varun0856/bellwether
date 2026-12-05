@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Varun0856/bellwether/internal/auth"
+	"github.com/Varun0856/bellwether/internal/guard"
 	"github.com/Varun0856/bellwether/internal/store"
 )
 
@@ -35,10 +36,20 @@ type Store interface {
 	DailyUsage(ctx context.Context, project string, since time.Time) ([]store.UsageDay, error)
 }
 
+// Guard is what the status endpoint reads. *guard.Guard satisfies it.
+type Guard interface {
+	Status(project string) []guard.ProjectStatus
+}
+
 // Options configures the API.
 type Options struct {
 	Store Store
-	Auth  *auth.Store // built with auth.NewReadStore.
+	// Guard feeds /v1/status. Without it that endpoint returns an empty list.
+	Guard Guard
+	// Static, when set, serves the dashboard at everything the API does not
+	// handle. It needs no key: it holds no data.
+	Static http.Handler
+	Auth   *auth.Store // built with auth.NewReadStore.
 	// AuthDisabled is for local development: no key is needed, and the caller
 	// may pick a project with ?project= (or see all of them).
 	AuthDisabled bool
@@ -64,6 +75,10 @@ func New(opts Options) *Handler {
 	}
 	h.mux.HandleFunc("GET /v1/incidents", h.incidents)
 	h.mux.HandleFunc("GET /v1/usage", h.usage)
+	h.mux.HandleFunc("GET /v1/status", h.status)
+	if opts.Static != nil {
+		h.mux.Handle("GET /", opts.Static)
+	}
 	return h
 }
 
@@ -180,6 +195,38 @@ func (h *Handler) usage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, map[string]any{"since": since.Format("2006-01-02"), "days": out})
+}
+
+type statusJSON struct {
+	Project         string  `json:"project"`
+	SpentMicros     int64   `json:"spent_micros"`
+	SpentUSD        float64 `json:"spent_usd"`
+	BudgetMicros    int64   `json:"budget_micros"`
+	BudgetUSD       float64 `json:"budget_usd"`
+	BudgetExhausted bool    `json:"budget_exhausted"`
+	InFlight        int     `json:"in_flight"`
+	BlockedRuns     int     `json:"blocked_runs"`
+}
+
+// status reports the live guard state: today's spend against budget, calls in
+// flight, and runs paused by the loop breaker. It reads memory only, so it
+// works even when the database is down. The numbers are this instance's.
+func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+	project, ok := h.project(w, r)
+	if !ok {
+		return
+	}
+	out := []statusJSON{}
+	if h.opts.Guard != nil {
+		for _, p := range h.opts.Guard.Status(project) {
+			out = append(out, statusJSON{
+				Project: p.Project, SpentMicros: p.SpentMicros, SpentUSD: float64(p.SpentMicros) / 1e6,
+				BudgetMicros: p.BudgetMicros, BudgetUSD: float64(p.BudgetMicros) / 1e6,
+				BudgetExhausted: p.BudgetExhausted, InFlight: p.InFlight, BlockedRuns: p.BlockedRuns,
+			})
+		}
+	}
+	writeJSON(w, map[string]any{"time": h.now().UTC(), "projects": out})
 }
 
 // storeError logs the real cause but tells the caller nothing about the database.

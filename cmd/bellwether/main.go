@@ -22,6 +22,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/api"
 	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/config"
+	"github.com/Varun0856/bellwether/internal/dashboard"
 	"github.com/Varun0856/bellwether/internal/events"
 	"github.com/Varun0856/bellwether/internal/explain"
 	"github.com/Varun0856/bellwether/internal/gateway"
@@ -383,6 +384,8 @@ func run() error {
 				Addr: cfg.APIListen,
 				Handler: api.New(api.Options{
 					Store:         st,
+					Guard:         grd,
+					Static:        dashboard.Handler(),
 					Auth:          auth.NewReadStore(readKeys),
 					AuthDisabled:  cfg.AuthDisabled,
 					AllowedOrigin: cfg.APIAllowedOrigin,

@@ -78,3 +78,14 @@ func (g *Guard) InFlight(project string) int {
 	}
 	return g.slots.inFlight(project)
 }
+
+// projects lists the projects with calls in flight right now.
+func (s *slots) projects() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.n))
+	for p := range s.n {
+		out = append(out, p)
+	}
+	return out
+}

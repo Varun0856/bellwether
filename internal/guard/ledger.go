@@ -56,3 +56,15 @@ func (l *Ledger) Spent(project string) int64 {
 	l.rollover()
 	return l.spent[project]
 }
+
+// projects lists the projects that have spent anything today.
+func (l *Ledger) projects() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rollover()
+	out := make([]string, 0, len(l.spent))
+	for p := range l.spent {
+		out = append(out, p)
+	}
+	return out
+}

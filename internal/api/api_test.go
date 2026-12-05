@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Varun0856/bellwether/internal/auth"
+	"github.com/Varun0856/bellwether/internal/guard"
 	"github.com/Varun0856/bellwether/internal/store"
 )
 
@@ -240,5 +241,63 @@ func TestGatewayKeysCannotReadTheAPI(t *testing.T) {
 	})
 	if w := get(h, "/v1/incidents", liveKey); w.Code != 401 {
 		t.Fatalf("a bw_live_ key must not read the API, got %d", w.Code)
+	}
+}
+
+type fakeGuard struct{ gotProject string }
+
+func (f *fakeGuard) Status(project string) []guard.ProjectStatus {
+	f.gotProject = project
+	return []guard.ProjectStatus{{Project: "myproject", SpentMicros: 1_500_000, BudgetMicros: 5_000_000, InFlight: 2, BlockedRuns: 1}}
+}
+
+func TestStatusIsScopedToTheKeysProject(t *testing.T) {
+	fg := &fakeGuard{}
+	h := setup(t, &fakeStore{}, func(o *Options) { o.Guard = fg })
+	w := get(h, "/v1/status?project=someone-else", key)
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if fg.gotProject != "myproject" {
+		t.Fatalf("asked the guard for %q, want the key's own project", fg.gotProject)
+	}
+	var body struct {
+		Projects []statusJSON `json:"projects"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	p := body.Projects[0]
+	if p.SpentUSD != 1.5 || p.BudgetUSD != 5 || p.InFlight != 2 || p.BlockedRuns != 1 {
+		t.Fatalf("got %+v", p)
+	}
+}
+
+func TestStatusNeedsAKeyAndWorksWithoutAGuard(t *testing.T) {
+	h := setup(t, &fakeStore{}, nil)
+	if w := get(h, "/v1/status", ""); w.Code != 401 {
+		t.Fatalf("no key: %d", w.Code)
+	}
+	w := get(h, "/v1/status", key)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"projects":[]`) {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestStatusStillWorksWhenTheDatabaseIsDown(t *testing.T) {
+	h := setup(t, &fakeStore{err: errors.New("db down")}, func(o *Options) { o.Guard = &fakeGuard{} })
+	if w := get(h, "/v1/status", key); w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+}
+
+func TestStaticServedWithoutAKeyAndAPIStillWins(t *testing.T) {
+	static := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("page")) })
+	h := setup(t, &fakeStore{}, func(o *Options) { o.Static = static })
+	if w := get(h, "/", ""); w.Code != 200 || w.Body.String() != "page" {
+		t.Fatalf("/: %d %q", w.Code, w.Body.String())
+	}
+	if w := get(h, "/v1/incidents", ""); w.Code != 401 {
+		t.Fatalf("the API must still demand a key: %d", w.Code)
 	}
 }
