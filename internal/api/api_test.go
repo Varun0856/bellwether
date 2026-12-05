@@ -33,13 +33,16 @@ func (f *fakeStore) DailyUsage(ctx context.Context, project string, since time.T
 	return f.usage, f.err
 }
 
-const key = "bw_live_0123456789012345678901234567890123456789"
+const (
+	key     = "bw_read_0123456789012345678901234567890123456789"
+	liveKey = "bw_live_0123456789012345678901234567890123456789"
+)
 
 func setup(t *testing.T, st *fakeStore, mod func(*Options)) *Handler {
 	t.Helper()
 	opts := Options{
 		Store: st,
-		Auth:  auth.NewStore(map[string]string{auth.Hash(key): "myproject"}),
+		Auth:  auth.NewReadStore(map[string]string{auth.Hash(key): "myproject"}),
 	}
 	if mod != nil {
 		mod(&opts)
@@ -226,5 +229,16 @@ func TestCORS(t *testing.T) {
 	plain := setup(t, &fakeStore{}, nil)
 	if get(plain, "/v1/incidents", key, "Origin", "https://dash.example.com").Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatal("CORS must be off by default")
+	}
+}
+
+func TestGatewayKeysCannotReadTheAPI(t *testing.T) {
+	// Even a gateway key whose hash is registered as a read key is refused,
+	// because the read store only accepts the bw_read_ prefix.
+	h := setup(t, &fakeStore{}, func(o *Options) {
+		o.Auth = auth.NewReadStore(map[string]string{auth.Hash(liveKey): "myproject"})
+	})
+	if w := get(h, "/v1/incidents", liveKey); w.Code != 401 {
+		t.Fatalf("a bw_live_ key must not read the API, got %d", w.Code)
 	}
 }

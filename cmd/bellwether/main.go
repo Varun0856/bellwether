@@ -38,7 +38,7 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "keygen":
-			keygen()
+			keygen(os.Args[2:])
 			return
 		case "test-alert":
 			testAlert()
@@ -58,7 +58,22 @@ func main() {
 	}
 }
 
-func keygen() {
+func keygen(args []string) {
+	if len(args) > 1 || (len(args) == 1 && args[0] != "read") {
+		fmt.Fprintln(os.Stderr, "usage: bellwether keygen [read]")
+		os.Exit(2)
+	}
+	if len(args) == 1 { // a read-only key for the dashboard API
+		key, hash, err := auth.GenerateRead()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Read-only API key (shown once, send it as the %s header to the API):\n  %s\n\n", api.KeyHeader, key)
+		fmt.Printf("Add this to BELLWETHER_READ_KEYS on the server (project:hash, comma separated).\n")
+		fmt.Printf("Use the same project name as the gateway key it should read:\n  myproject:%s\n", hash)
+		return
+	}
 	key, hash, err := auth.Generate()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -183,6 +198,13 @@ func run() error {
 	}
 	if err := cfg.SetKeys(keys); err != nil {
 		return err
+	}
+	readKeys, err := auth.ParseKeys(os.Getenv("BELLWETHER_READ_KEYS"))
+	if err != nil {
+		return fmt.Errorf("BELLWETHER_READ_KEYS: %w", err)
+	}
+	if cfg.APIListen != "" && !cfg.AuthDisabled && len(readKeys) == 0 {
+		return errors.New("BELLWETHER_API_LISTEN is set but BELLWETHER_READ_KEYS is empty: run `bellwether keygen read`")
 	}
 	if cfg.AuthDisabled {
 		logger.Warn("authentication is disabled; use this for local development only")
@@ -353,7 +375,7 @@ func run() error {
 				Addr: cfg.APIListen,
 				Handler: api.New(api.Options{
 					Store:         st,
-					Auth:          auth.NewStore(cfg.Keys),
+					Auth:          auth.NewReadStore(readKeys),
 					AuthDisabled:  cfg.AuthDisabled,
 					AllowedOrigin: cfg.APIAllowedOrigin,
 					Logger:        logger,

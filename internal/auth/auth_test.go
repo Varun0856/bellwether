@@ -46,3 +46,31 @@ func TestParseKeysErrors(t *testing.T) {
 		t.Errorf("empty spec should yield no keys, got %v %v", m, err)
 	}
 }
+
+func TestReadKeysAndGatewayKeysAreNotInterchangeable(t *testing.T) {
+	live, liveHash, _ := Generate()
+	read, readHash, err := GenerateRead()
+	if err != nil || !strings.HasPrefix(read, ReadPrefix) || len(readHash) != 64 {
+		t.Fatalf("bad read key: %q %v", read, err)
+	}
+	gateway := NewStore(map[string]string{liveHash: "proj"})
+	reads := NewReadStore(map[string]string{readHash: "proj"})
+
+	if name, ok := reads.Authenticate(read); !ok || name != "proj" {
+		t.Fatalf("read key rejected by the read store: %q %v", name, ok)
+	}
+	if name, ok := gateway.Authenticate(live); !ok || name != "proj" {
+		t.Fatalf("gateway key rejected by the gateway store: %q %v", name, ok)
+	}
+	if _, ok := gateway.Authenticate(read); ok {
+		t.Fatal("a read key must not pass as a gateway key")
+	}
+	if _, ok := reads.Authenticate(live); ok {
+		t.Fatal("a gateway key must not read the API")
+	}
+	// Even if someone configures a read key's hash on the gateway side.
+	misconfigured := NewStore(map[string]string{readHash: "proj"})
+	if _, ok := misconfigured.Authenticate(read); ok {
+		t.Fatal("a store must only accept keys with its own prefix")
+	}
+}

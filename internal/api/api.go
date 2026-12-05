@@ -19,7 +19,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/store"
 )
 
-// KeyHeader carries the Bellwether key, the same one the gateway uses.
+// KeyHeader carries a read-only API key (bw_read_...). Gateway keys are refused
 const KeyHeader = "X-Bellwether-Key"
 
 const (
@@ -38,7 +38,7 @@ type Store interface {
 // Options configures the API.
 type Options struct {
 	Store Store
-	Auth  *auth.Store
+	Auth  *auth.Store // built with auth.NewReadStore.
 	// AuthDisabled is for local development: no key is needed, and the caller
 	// may pick a project with ?project= (or see all of them).
 	AuthDisabled bool

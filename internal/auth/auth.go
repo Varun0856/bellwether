@@ -16,16 +16,27 @@ import (
 	"strings"
 )
 
-// Prefix marks a Bellwether key so it is easy to spot in logs and secret scanners.
-const Prefix = "bw_live_"
+const (
+	// Prefix marks a key that sends traffic through the gateway. It is easy to
+	// spot in logs and secret scanners.
+	Prefix = "bw_live_"
+	// ReadPrefix marks a key that can only read the API. It is safe to give to
+	// a dashboard: it cannot spend money, and the gateway rejects it.
+	ReadPrefix = "bw_read_"
+)
 
-// Generate creates a new key and returns it with its hash.
-func Generate() (key, hash string, err error) {
+// Generate creates a new gateway key and returns it with its hash.
+func Generate() (key, hash string, err error) { return generate(Prefix) }
+
+// GenerateRead creates a new read-only API key and returns it with its hash.
+func GenerateRead() (key, hash string, err error) { return generate(ReadPrefix) }
+
+func generate(prefix string) (key, hash string, err error) {
 	var b [20]byte
 	if _, err = rand.Read(b[:]); err != nil {
 		return "", "", fmt.Errorf("generate key: %w", err)
 	}
-	key = Prefix + hex.EncodeToString(b[:])
+	key = prefix + hex.EncodeToString(b[:])
 	return key, Hash(key), nil
 }
 
@@ -35,18 +46,26 @@ func Hash(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Store maps key hashes to the name of the project that owns the key.
+// Store maps key hashes to the name of the project that owns the key. A store
+// only accepts keys of one kind, so a read key can never pass as a gateway key
+// or the other way round.
 type Store struct {
+	prefix string
 	byHash map[string]string
 }
 
-// NewStore builds a store from a hash -> name map.
-func NewStore(byHash map[string]string) *Store {
+// NewStore builds a store of gateway keys from a hash -> name map.
+func NewStore(byHash map[string]string) *Store { return newStore(Prefix, byHash) }
+
+// NewReadStore builds a store of read-only API keys from a hash -> name map.
+func NewReadStore(byHash map[string]string) *Store { return newStore(ReadPrefix, byHash) }
+
+func newStore(prefix string, byHash map[string]string) *Store {
 	cp := make(map[string]string, len(byHash))
 	for h, n := range byHash {
 		cp[h] = n
 	}
-	return &Store{byHash: cp}
+	return &Store{prefix: prefix, byHash: cp}
 }
 
 // Len reports how many keys are configured.
@@ -54,7 +73,7 @@ func (s *Store) Len() int { return len(s.byHash) }
 
 // Authenticate returns the project name for a presented key.
 func (s *Store) Authenticate(key string) (name string, ok bool) {
-	if !strings.HasPrefix(key, Prefix) || len(key) > 128 {
+	if !strings.HasPrefix(key, s.prefix) || len(key) > 128 {
 		return "", false
 	}
 	name, ok = s.byHash[Hash(key)]
