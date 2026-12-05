@@ -339,9 +339,6 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 		Truncated:   obs.truncated,
 		BytesServed: obs.bytes,
 	}
-	if g.opts.Bus != nil {
-		g.opts.Bus.Emit(ev)
-	}
 
 	m := g.opts.Metrics
 	m.Add("bellwether_requests_total", 1, "provider", c.provider, "status_class", statusClass(c.status))
@@ -359,6 +356,9 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 		m.Add("bellwether_cost_unknown_total", 1, "provider", c.provider)
 	case c.status >= 200 && c.status < 300:
 		m.Add("bellwether_cost_unknown_total", 1, "provider", c.provider)
+	}
+	if g.opts.Bus != nil {
+		g.opts.Bus.Emit(ev)
 	}
 }
 
