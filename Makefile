@@ -1,5 +1,5 @@
 
-.PHONY: test build run docker fmt
+.PHONY: test build run docker fmt demo
 
 test:
 	go vet ./... && go test -race -count=1 ./...
@@ -15,3 +15,6 @@ docker:
 
 fmt:
 	gofmt -w .
+
+demo: build
+	./bin/bellwether demo

@@ -4,6 +4,8 @@
 //	bellwether keygen       create an API key and print its hash
 //	bellwether test-alert   send a sample alert to the configured Slack webhook
 //	bellwether version      print the version
+//	bellwether demo         run a self-contained demo with a fake provider
+//	bellwether healthcheck  exit 0 if a running gateway is healthy (for Docker)
 package main
 
 import (
@@ -43,12 +45,18 @@ func main() {
 		case "test-alert":
 			testAlert()
 			return
+		case "demo":
+			demoMain()
+			return
+		case "healthcheck":
+			healthcheck()
+			return
 		case "version", "--version":
 			fmt.Println("bellwether", version)
 			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, test-alert, version)\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, demo, test-alert, healthcheck, version)\n", os.Args[1])
 			os.Exit(2)
 		}
 	}
