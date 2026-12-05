@@ -7,6 +7,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -54,6 +55,11 @@ type Config struct {
 	AnthropicAPIKey string
 	// PostmortemModel is the model that writes postmortems.
 	PostmortemModel string
+	// APIListen is where the read-only API listens, such as 127.0.0.1:9091.
+	// Empty turns the API off.
+	APIListen string
+	// APIAllowedOrigin is the one browser origin allowed to call the API.
+	APIAllowedOrigin string
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -75,6 +81,25 @@ func Load(getenv func(string) string) (*Config, error) {
 	var err error
 	if c.AuthDisabled, err = boolean(getenv, "BELLWETHER_AUTH_DISABLED"); err != nil {
 		return nil, err
+	}
+	c.APIListen = strings.TrimSpace(getenv("BELLWETHER_API_LISTEN"))
+	if c.APIListen != "" {
+		if _, _, err := net.SplitHostPort(c.APIListen); err != nil {
+			return nil, errors.New("BELLWETHER_API_LISTEN must look like host:port, for example 127.0.0.1:9091")
+		}
+		// With auth off the API would show every project's data to anyone who
+		// can reach it, so it may only listen on this machine.
+		if c.AuthDisabled && !isLoopback(c.APIListen) {
+			return nil, errors.New("BELLWETHER_API_LISTEN must be a loopback address (127.0.0.1) while BELLWETHER_AUTH_DISABLED is set")
+		}
+	}
+	if v := strings.TrimSpace(getenv("BELLWETHER_API_ALLOWED_ORIGIN")); v != "" {
+		u, err := url.Parse(v)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
+			u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return nil, errors.New("BELLWETHER_API_ALLOWED_ORIGIN must be an origin such as https://dashboard.example.com, with no path")
+		}
+		c.APIAllowedOrigin = v
 	}
 	insecure, err := boolean(getenv, "BELLWETHER_ALLOW_INSECURE_UPSTREAM")
 	if err != nil {
@@ -221,4 +246,17 @@ func boolean(getenv func(string) string, key string) (bool, error) {
 		return false, fmt.Errorf("%s must be true or false", key)
 	}
 	return b, nil
+}
+
+// isLoopback reports whether a host:port address only listens on this machine.
+func isLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Varun0856/bellwether/internal/api"
 	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/config"
 	"github.com/Varun0856/bellwether/internal/events"
@@ -341,7 +342,30 @@ func run() error {
 		WriteTimeout:      10 * time.Second,
 	}
 
-	errc := make(chan error, 2)
+	// The read-only API runs on its own port and needs the database.
+	var apiSrv *http.Server
+	if cfg.APIListen != "" {
+		if st == nil {
+			logger.Warn("the API needs the database: BELLWETHER_API_LISTEN is ignored")
+		} else {
+			apiSrv = &http.Server{
+				Addr: cfg.APIListen,
+				Handler: api.New(api.Options{
+					Store:         st,
+					Auth:          auth.NewStore(cfg.Keys),
+					AuthDisabled:  cfg.AuthDisabled,
+					AllowedOrigin: cfg.APIAllowedOrigin,
+					Logger:        logger,
+				}),
+				ReadHeaderTimeout: 5 * time.Second,
+				WriteTimeout:      15 * time.Second,
+				IdleTimeout:       60 * time.Second,
+				MaxHeaderBytes:    16 << 10,
+			}
+		}
+	}
+
+	errc := make(chan error, 3)
 	go func() {
 		logger.Info("gateway listening", "addr", cfg.Listen, "version", version)
 		errc <- main.ListenAndServe()
@@ -350,6 +374,13 @@ func run() error {
 		logger.Info("admin listening", "addr", cfg.AdminListen)
 		errc <- admin.ListenAndServe()
 	}()
+
+	if apiSrv != nil {
+		go func() {
+			logger.Info("api listening", "addr", cfg.APIListen)
+			errc <- apiSrv.ListenAndServe()
+		}()
+	}
 
 	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -370,6 +401,9 @@ func run() error {
 	ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 	defer done()
 	_ = main.Shutdown(ctx) // no new calls, so no new incidents or events after this
+	if apiSrv != nil {
+		_ = apiSrv.Shutdown(ctx)
+	}
 	bus.Close(ctx)
 	if writer != nil {
 		writer.Close(ctx)

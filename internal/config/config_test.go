@@ -155,3 +155,46 @@ func TestBadPostmortemSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestAPISettings(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil || c.APIListen != "" || c.APIAllowedOrigin != "" {
+		t.Fatalf("API must default to off: %v", err)
+	}
+	c, err = Load(env(map[string]string{
+		"BELLWETHER_API_LISTEN":         "127.0.0.1:9091",
+		"BELLWETHER_API_ALLOWED_ORIGIN": "https://dash.example.com",
+	}))
+	if err != nil || c.APIListen != "127.0.0.1:9091" || c.APIAllowedOrigin != "https://dash.example.com" {
+		t.Fatalf("valid API settings rejected: %v", err)
+	}
+}
+
+func TestBadAPISettings(t *testing.T) {
+	for _, listen := range []string{"9091", "not an address"} {
+		if _, err := Load(env(map[string]string{"BELLWETHER_API_LISTEN": listen})); err == nil {
+			t.Errorf("listen %q should be rejected", listen)
+		}
+	}
+	for _, origin := range []string{"dash.example.com", "https://dash.example.com/", "ftp://x.com", "https://u:p@x.com", "*"} {
+		if _, err := Load(env(map[string]string{"BELLWETHER_API_ALLOWED_ORIGIN": origin})); err == nil {
+			t.Errorf("origin %q should be rejected", origin)
+		}
+	}
+}
+
+func TestAPIWithAuthDisabledMustBeLoopback(t *testing.T) {
+	disabled := map[string]string{"BELLWETHER_AUTH_DISABLED": "true"}
+	for _, ok := range []string{"127.0.0.1:9091", "localhost:9091", "[::1]:9091"} {
+		disabled["BELLWETHER_API_LISTEN"] = ok
+		if _, err := Load(env(disabled)); err != nil {
+			t.Errorf("%q should be allowed: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{":9091", "0.0.0.0:9091", "10.0.0.5:9091"} {
+		disabled["BELLWETHER_API_LISTEN"] = bad
+		if _, err := Load(env(disabled)); err == nil {
+			t.Errorf("%q must be rejected while auth is disabled", bad)
+		}
+	}
+}

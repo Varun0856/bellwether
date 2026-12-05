@@ -1,0 +1,230 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Varun0856/bellwether/internal/auth"
+	"github.com/Varun0856/bellwether/internal/store"
+)
+
+type fakeStore struct {
+	incidents  []store.Incident
+	usage      []store.UsageDay
+	err        error
+	gotProject string
+	gotLimit   int
+	gotSince   time.Time
+}
+
+func (f *fakeStore) ListIncidents(ctx context.Context, project string, limit int) ([]store.Incident, error) {
+	f.gotProject, f.gotLimit = project, limit
+	return f.incidents, f.err
+}
+
+func (f *fakeStore) DailyUsage(ctx context.Context, project string, since time.Time) ([]store.UsageDay, error) {
+	f.gotProject, f.gotSince = project, since
+	return f.usage, f.err
+}
+
+const key = "bw_live_0123456789012345678901234567890123456789"
+
+func setup(t *testing.T, st *fakeStore, mod func(*Options)) *Handler {
+	t.Helper()
+	opts := Options{
+		Store: st,
+		Auth:  auth.NewStore(map[string]string{auth.Hash(key): "myproject"}),
+	}
+	if mod != nil {
+		mod(&opts)
+	}
+	h := New(opts)
+	h.now = func() time.Time { return time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC) }
+	return h
+}
+
+func get(h http.Handler, target, apiKey string, hdr ...string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, target, nil)
+	if apiKey != "" {
+		r.Header.Set(KeyHeader, apiKey)
+	}
+	for i := 0; i+1 < len(hdr); i += 2 {
+		r.Header.Set(hdr[i], hdr[i+1])
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestRequiresKey(t *testing.T) {
+	h := setup(t, &fakeStore{}, nil)
+	for _, k := range []string{"", "bw_live_wrong", "not-a-key"} {
+		for _, path := range []string{"/v1/incidents", "/v1/usage"} {
+			if w := get(h, path, k); w.Code != 401 {
+				t.Errorf("%s with key %q: status %d, want 401", path, k, w.Code)
+			}
+		}
+	}
+}
+
+func TestKeyOnlySeesItsOwnProject(t *testing.T) {
+	st := &fakeStore{}
+	h := setup(t, st, nil)
+	get(h, "/v1/incidents?project=someone-else", key)
+	if st.gotProject != "myproject" {
+		t.Fatalf("incidents queried for %q, want the key's own project", st.gotProject)
+	}
+	get(h, "/v1/usage?project=someone-else", key)
+	if st.gotProject != "myproject" {
+		t.Fatalf("usage queried for %q, want the key's own project", st.gotProject)
+	}
+}
+
+func TestIncidentsJSON(t *testing.T) {
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	st := &fakeStore{incidents: []store.Incident{
+		{ID: 7, Time: at, Project: "myproject", RunKey: "myproject/r1", Reason: "loop_detected",
+			Detail: "10 identical calls", Postmortem: "*What happened* a loop", PostmortemAt: &at},
+	}}
+	w := get(setup(t, st, nil), "/v1/incidents?limit=5", key)
+
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status=%d headers=%v", w.Code, w.Header())
+	}
+	if st.gotLimit != 5 {
+		t.Fatalf("limit = %d", st.gotLimit)
+	}
+	var body struct {
+		Incidents []map[string]any `json:"incidents"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || len(body.Incidents) != 1 {
+		t.Fatalf("body: %s (%v)", w.Body.String(), err)
+	}
+	inc := body.Incidents[0]
+	if inc["id"].(float64) != 7 || inc["reason"] != "loop_detected" || inc["run_key"] != "myproject/r1" ||
+		inc["postmortem"] != "*What happened* a loop" || inc["postmortem_at"] == nil {
+		t.Fatalf("unexpected incident: %v", inc)
+	}
+}
+
+func TestEmptyResultsAreArraysNotNull(t *testing.T) {
+	h := setup(t, &fakeStore{}, nil)
+	if body := get(h, "/v1/incidents", key).Body.String(); !strings.Contains(body, `"incidents":[]`) {
+		t.Fatalf("incidents body: %s", body)
+	}
+	if body := get(h, "/v1/usage", key).Body.String(); !strings.Contains(body, `"days":[]`) {
+		t.Fatalf("usage body: %s", body)
+	}
+}
+
+func TestUsageJSONAndWindow(t *testing.T) {
+	st := &fakeStore{usage: []store.UsageDay{
+		{Day: "2026-12-04", Project: "myproject", Calls: 10, BlockedCalls: 2, ErrorCalls: 1,
+			InputTokens: 1000, OutputTokens: 500, CostMicros: 1_500_000, EstimatedCalls: 3},
+	}}
+	w := get(setup(t, st, nil), "/v1/usage?days=3", key)
+
+	// Last 3 days = today (Dec 4) plus the 2 before it.
+	if !st.gotSince.Equal(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("since = %s", st.gotSince)
+	}
+	var body struct {
+		Since string           `json:"since"`
+		Days  []map[string]any `json:"days"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Since != "2026-12-02" || len(body.Days) != 1 {
+		t.Fatalf("body: %s (%v)", w.Body.String(), err)
+	}
+	d := body.Days[0]
+	if d["date"] != "2026-12-04" || d["calls"].(float64) != 10 || d["blocked_calls"].(float64) != 2 ||
+		d["cost_micros"].(float64) != 1_500_000 || d["cost_usd"].(float64) != 1.5 || d["estimated_calls"].(float64) != 3 {
+		t.Fatalf("unexpected day: %v", d)
+	}
+}
+
+func TestDefaultWindowIsSevenDays(t *testing.T) {
+	st := &fakeStore{}
+	get(setup(t, st, nil), "/v1/usage", key)
+	if !st.gotSince.Equal(time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("since = %s", st.gotSince)
+	}
+}
+
+func TestBadParametersAreRejected(t *testing.T) {
+	h := setup(t, &fakeStore{}, nil)
+	for _, path := range []string{
+		"/v1/incidents?limit=0", "/v1/incidents?limit=201", "/v1/incidents?limit=abc", "/v1/incidents?limit=-1",
+		"/v1/usage?days=0", "/v1/usage?days=91", "/v1/usage?days=x",
+	} {
+		if w := get(h, path, key); w.Code != 400 {
+			t.Errorf("%s: status %d, want 400", path, w.Code)
+		}
+	}
+}
+
+func TestDatabaseErrorIsHidden(t *testing.T) {
+	st := &fakeStore{err: errors.New("dial tcp 10.0.0.5:5432: password authentication failed for user bellwether")}
+	w := get(setup(t, st, nil), "/v1/incidents", key)
+	if w.Code != 503 {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "10.0.0.5") || strings.Contains(w.Body.String(), "password") {
+		t.Fatalf("database details leaked: %s", w.Body.String())
+	}
+}
+
+func TestOnlyGETIsAllowed(t *testing.T) {
+	h := setup(t, &fakeStore{}, nil)
+	r := httptest.NewRequest(http.MethodPost, "/v1/incidents", nil)
+	r.Header.Set(KeyHeader, key)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 405 {
+		t.Fatalf("POST status = %d, want 405", w.Code)
+	}
+}
+
+func TestAuthDisabledChoosesProject(t *testing.T) {
+	st := &fakeStore{}
+	h := setup(t, st, func(o *Options) { o.AuthDisabled = true; o.Auth = nil })
+	if w := get(h, "/v1/incidents?project=dev", ""); w.Code != 200 || st.gotProject != "dev" {
+		t.Fatalf("status=%d project=%q", w.Code, st.gotProject)
+	}
+	get(h, "/v1/incidents", "")
+	if st.gotProject != "" {
+		t.Fatalf("no project means all, got %q", st.gotProject)
+	}
+}
+
+func TestCORS(t *testing.T) {
+	h := setup(t, &fakeStore{}, func(o *Options) { o.AllowedOrigin = "https://dash.example.com" })
+
+	w := get(h, "/v1/incidents", key, "Origin", "https://dash.example.com")
+	if w.Header().Get("Access-Control-Allow-Origin") != "https://dash.example.com" {
+		t.Fatalf("allowed origin not echoed: %v", w.Header())
+	}
+	w = get(h, "/v1/incidents", key, "Origin", "https://evil.example.com")
+	if w.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("other origins must not be allowed")
+	}
+
+	r := httptest.NewRequest(http.MethodOptions, "/v1/incidents", nil)
+	r.Header.Set("Origin", "https://dash.example.com")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != 204 || !strings.Contains(rec.Header().Get("Access-Control-Allow-Headers"), KeyHeader) {
+		t.Fatalf("preflight: status=%d headers=%v", rec.Code, rec.Header())
+	}
+
+	// With no origin configured, nothing is added.
+	plain := setup(t, &fakeStore{}, nil)
+	if get(plain, "/v1/incidents", key, "Origin", "https://dash.example.com").Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("CORS must be off by default")
+	}
+}
