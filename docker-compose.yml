@@ -46,7 +46,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: bellwether
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-only-change-me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       POSTGRES_DB: bellwether
       # reachable from this machine only
     volumes:
