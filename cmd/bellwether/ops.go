@@ -54,6 +54,36 @@ func setDefault(key, value string) {
 	}
 }
 
+// applyDemoEnv configures the process for the demo.
+//
+// Anything that decides what the demo does is forced, whatever the operator's
+// own settings are: the demo must accept only its own keys, talk only to its
+// own fake provider (never a real one) and use its own budget and loop
+// settings. Anything that only says where to listen or where to report to is
+// a default, so a database, Slack or custom ports still work.
+func applyDemoEnv(providerURL string) {
+	for k, v := range map[string]string{
+		"BELLWETHER_AUTH_DISABLED":           "false",
+		"BELLWETHER_KEYS":                    demo.KeysEnv(),
+		"BELLWETHER_READ_KEYS":               demo.ReadKeysEnv(),
+		"BELLWETHER_UPSTREAM_OPENAI":         providerURL,
+		"BELLWETHER_UPSTREAM_ANTHROPIC":      providerURL,
+		"BELLWETHER_ALLOW_INSECURE_UPSTREAM": "true",
+		"BELLWETHER_DAILY_BUDGET_USD":        "",
+		"BELLWETHER_PROJECT_BUDGETS_USD":     demo.ProjectBudget + ":" + demo.BudgetUSD,
+		"BELLWETHER_LOOP_THRESHOLD":          "5",
+		"BELLWETHER_LOOP_COOLDOWN":           "1m",
+		"BELLWETHER_MAX_CONCURRENT":          "",
+		"BELLWETHER_PRICES_FILE":             "",
+	} {
+		os.Setenv(k, v)
+	}
+	setDefault("BELLWETHER_LISTEN", "127.0.0.1:8080")
+	setDefault("BELLWETHER_ADMIN_LISTEN", "127.0.0.1:9090")
+	setDefault("BELLWETHER_API_LISTEN", "127.0.0.1:9091")
+	setDefault("BELLWETHER_EVENTS_LOG", "off")
+}
+
 // demoMain runs a complete, self-contained demo: a fake provider, the real
 // gateway pointed at it, and three scripted agents. Settings the operator
 // already made (a database, Slack, ports) are respected, so the demo can feed
@@ -68,19 +98,7 @@ func demoMain() {
 	go func() { _ = provider.Serve(ln) }()
 	providerURL := "http://" + ln.Addr().String()
 
-	setDefault("BELLWETHER_KEYS", demo.KeysEnv())
-	setDefault("BELLWETHER_READ_KEYS", demo.ReadKeysEnv())
-	setDefault("BELLWETHER_UPSTREAM_OPENAI", providerURL)
-	setDefault("BELLWETHER_UPSTREAM_ANTHROPIC", providerURL)
-	setDefault("BELLWETHER_ALLOW_INSECURE_UPSTREAM", "true")
-	setDefault("BELLWETHER_LISTEN", "127.0.0.1:8080")
-	setDefault("BELLWETHER_ADMIN_LISTEN", "127.0.0.1:9090")
-	setDefault("BELLWETHER_API_LISTEN", "127.0.0.1:9091")
-	setDefault("BELLWETHER_PROJECT_BUDGETS_USD", demo.ProjectBudget+":"+demo.BudgetUSD)
-	setDefault("BELLWETHER_LOOP_THRESHOLD", "5")
-	setDefault("BELLWETHER_LOOP_COOLDOWN", "1m")
-	setDefault("BELLWETHER_EVENTS_LOG", "off")
-
+	applyDemoEnv(providerURL)
 	gateway := "http://" + localAddr(os.Getenv("BELLWETHER_LISTEN"))
 	admin := "http://" + localAddr(os.Getenv("BELLWETHER_ADMIN_LISTEN"))
 	api := "http://" + localAddr(os.Getenv("BELLWETHER_API_LISTEN"))
