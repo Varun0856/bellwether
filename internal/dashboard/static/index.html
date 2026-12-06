@@ -3,10 +3,70 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Bellwether</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
 </head>
 <body>
-<h1>Bellwether</h1>
-<p>The dashboard is being built. The API is live at <code>/v1/incidents</code>, <code>/v1/usage</code> and <code>/v1/status</code>.</p>
+<header class="bar">
+  <div class="brand">
+    <svg class="bell" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 17V11a6 6 0 0 1 12 0v6l1.5 2h-15z"/><path d="M10 21a2 2 0 0 0 4 0"/></svg>
+    <span>Bellwether</span>
+  </div>
+  <div class="bar-right" id="bar-right" hidden>
+    <span class="updated" id="updated" aria-live="polite"></span>
+    <button type="button" class="link" id="signout">Sign out</button>
+  </div>
+</header>
+
+<main>
+  <section id="login" class="login" hidden>
+    <h1>Open your dashboard</h1>
+    <p class="muted">Paste a read-only key (it starts with <code>bw_read_</code>). Create one with <code>bellwether keygen read &lt;project&gt;</code>. The key stays in this browser tab and is cleared when you close it.</p>
+    <form id="login-form" autocomplete="off">
+      <label for="key">Read-only key</label>
+      <input id="key" name="key" type="password" spellcheck="false" autocapitalize="off" required>
+      <p class="form-error" id="login-error" role="alert" hidden></p>
+      <button type="submit" class="primary">Open dashboard</button>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <p class="banner" id="banner" role="status" hidden></p>
+
+    <section aria-labelledby="h-now">
+      <h2 id="h-now">Right now</h2>
+      <div id="now"></div>
+    </section>
+
+    <section aria-labelledby="h-spend">
+      <div class="head">
+        <h2 id="h-spend">Spend</h2>
+        <div class="range" role="group" aria-label="Time range">
+          <button type="button" data-days="7" aria-pressed="true">7 days</button>
+          <button type="button" data-days="14" aria-pressed="false">14 days</button>
+          <button type="button" data-days="30" aria-pressed="false">30 days</button>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="chart-wrap" id="chart-wrap">
+          <div id="chart"></div>
+          <div class="tip" id="tip" role="status" hidden></div>
+        </div>
+        <details class="table-view">
+          <summary>Show as table</summary>
+          <div class="scroll"><table id="usage-table"></table></div>
+        </details>
+      </div>
+    </section>
+
+    <section aria-labelledby="h-inc">
+      <h2 id="h-inc">Incidents</h2>
+      <div id="incidents"></div>
+    </section>
+  </div>
+</main>
+<script src="app.js"></script>
 </body>
 </html>
