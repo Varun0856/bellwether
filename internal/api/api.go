@@ -43,6 +43,7 @@ type Guard interface {
 
 // Options configures the API.
 type Options struct {
+	// Store may be nil (no database): incidents and usage then answer 503.
 	Store Store
 	// Guard feeds /v1/status. Without it that endpoint returns an empty list.
 	Guard Guard
@@ -111,6 +112,10 @@ func (h *Handler) project(w http.ResponseWriter, r *http.Request) (project strin
 		writeError(w, http.StatusUnauthorized, "missing or invalid "+KeyHeader)
 		return "", false
 	}
+	// The reserved all-projects read key sees everything.
+	if name == auth.AllProjects {
+		return "", true
+	}
 	// A key only ever sees its own project, whatever ?project= says.
 	return name, true
 }
@@ -128,7 +133,7 @@ type incidentJSON struct {
 
 func (h *Handler) incidents(w http.ResponseWriter, r *http.Request) {
 	project, ok := h.project(w, r)
-	if !ok {
+	if !ok || !h.haveStore(w) {
 		return
 	}
 	limit, ok := intParam(w, r, "limit", defaultLimit, 1, maxLimit)
@@ -168,7 +173,7 @@ type usageJSON struct {
 
 func (h *Handler) usage(w http.ResponseWriter, r *http.Request) {
 	project, ok := h.project(w, r)
-	if !ok {
+	if !ok || !h.haveStore(w) {
 		return
 	}
 	days, ok := intParam(w, r, "days", defaultDays, 1, maxDays)
@@ -227,6 +232,16 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, map[string]any{"time": h.now().UTC(), "projects": out})
+}
+
+// haveStore answers 503 when the gateway runs without a database, so history
+// endpoints fail cleanly while live status keeps working.
+func (h *Handler) haveStore(w http.ResponseWriter) bool {
+	if h.opts.Store != nil {
+		return true
+	}
+	writeError(w, http.StatusServiceUnavailable, "history needs a database: set BELLWETHER_DATABASE_URL")
+	return false
 }
 
 // storeError logs the real cause but tells the caller nothing about the database.

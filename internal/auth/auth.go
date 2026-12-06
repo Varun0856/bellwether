@@ -80,6 +80,11 @@ func (s *Store) Authenticate(key string) (name string, ok bool) {
 	return name, ok
 }
 
+// AllProjects is a reserved project name for read-only keys: a read key
+// registered as "*" may see every project. Use it for an operator's own
+// dashboard, never for a key you hand to a customer.
+const AllProjects = "*"
+
 // ParseKeys parses "name:sha256hex,name2:sha256hex" into a hash -> name map.
 func ParseKeys(spec string) (map[string]string, error) {
 	out := map[string]string{}

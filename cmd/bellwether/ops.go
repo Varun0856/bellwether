@@ -109,18 +109,19 @@ Bellwether demo. A fake provider and three scripted agents, no real keys or mone
   gateway   %s
   metrics   %s/metrics
   api       %s   (needs BELLWETHER_DATABASE_URL)
+	dashboard %s   (open in a browser, paste the key below)
 
   demo-support-agent    healthy traffic
   demo-research-agent   gets stuck in a loop after about 15 seconds
   demo-budget-test      spends its tiny budget after about 30 seconds
 
-Read-only API key: %s
+Dashboard key (sees all three agents): %s
 
 These demo keys are public. Never expose a demo gateway to a network.
 Set BELLWETHER_SLACK_WEBHOOK_URL to see the alerts arrive in Slack.
 Press Ctrl-C to stop.
 
-`, gateway, admin, api, demo.ReadKey(demo.ProjectSupport))
+`, gateway, admin, api, api, demo.AllReadKey())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

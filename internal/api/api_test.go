@@ -301,3 +301,37 @@ func TestStaticServedWithoutAKeyAndAPIStillWins(t *testing.T) {
 		t.Fatalf("the API must still demand a key: %d", w.Code)
 	}
 }
+
+func TestAllProjectsKeySeesEveryProject(t *testing.T) {
+	st, fg := &fakeStore{}, &fakeGuard{}
+	h := setup(t, st, func(o *Options) {
+		o.Guard = fg
+		o.Auth = auth.NewReadStore(map[string]string{auth.Hash(key): auth.AllProjects})
+	})
+	for _, path := range []string{"/v1/incidents", "/v1/usage", "/v1/status"} {
+		st.gotProject, fg.gotProject = "x", "x"
+		if w := get(h, path+"?project=ignored", key); w.Code != 200 {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+		got := st.gotProject
+		if path == "/v1/status" {
+			got = fg.gotProject
+		}
+		if got != "" {
+			t.Fatalf("%s: the all-projects key must query every project, and ?project= must not change that; got %q", path, got)
+		}
+	}
+}
+
+func TestHistoryNeedsADatabaseButStatusDoesNot(t *testing.T) {
+	h := setup(t, nil, func(o *Options) { o.Store = nil; o.Guard = &fakeGuard{} })
+	for _, path := range []string{"/v1/incidents", "/v1/usage"} {
+		w := get(h, path, key)
+		if w.Code != 503 || !strings.Contains(w.Body.String(), "BELLWETHER_DATABASE_URL") {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	if w := get(h, "/v1/status", key); w.Code != 200 {
+		t.Errorf("status: %d", w.Code)
+	}
+}

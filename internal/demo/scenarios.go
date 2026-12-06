@@ -44,8 +44,14 @@ func demoKey(prefix, project string) string {
 
 // KeysEnv and ReadKeysEnv format the demo keys for BELLWETHER_KEYS and
 // BELLWETHER_READ_KEYS.
-func KeysEnv() string     { return keysEnv(GatewayKey) }
-func ReadKeysEnv() string { return keysEnv(ReadKey) }
+func KeysEnv() string { return keysEnv(GatewayKey) }
+func ReadKeysEnv() string {
+	return keysEnv(ReadKey) + "," + auth.AllProjects + ":" + auth.Hash(AllReadKey())
+}
+
+// AllReadKey is the demo read key that sees every demo project, which is the
+// one the dashboard needs to show all three agents at once.
+func AllReadKey() string { return ReadKey(auth.AllProjects) }
 
 func keysEnv(key func(string) string) string {
 	parts := make([]string, len(Projects))

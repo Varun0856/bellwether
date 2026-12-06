@@ -68,11 +68,18 @@ func main() {
 }
 
 func keygen(args []string) {
-	if len(args) > 1 || (len(args) == 1 && args[0] != "read") {
-		fmt.Fprintln(os.Stderr, "usage: bellwether keygen [read]")
+	if len(args) > 2 || (len(args) > 0 && args[0] != "read") {
+		fmt.Fprintln(os.Stderr, "usage: bellwether keygen [read [project|--all]]")
 		os.Exit(2)
 	}
-	if len(args) == 1 { // a read-only key for the dashboard API
+	if len(args) >= 1 { // a read-only key for the dashboard and API
+		project := "myproject"
+		if len(args) == 2 {
+			project = args[1]
+			if project == "--all" {
+				project = auth.AllProjects
+			}
+		}
 		key, hash, err := auth.GenerateRead()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
@@ -80,7 +87,11 @@ func keygen(args []string) {
 		}
 		fmt.Printf("Read-only API key (shown once, send it as the %s header to the API):\n  %s\n\n", api.KeyHeader, key)
 		fmt.Printf("Add this to BELLWETHER_READ_KEYS on the server (project:hash, comma separated).\n")
-		fmt.Printf("Use the same project name as the gateway key it should read:\n  myproject:%s\n", hash)
+		if project == auth.AllProjects {
+			fmt.Printf("This key can see every project. Keep it to yourself:\n  %s:%s\n", project, hash)
+		} else {
+			fmt.Printf("It can see only that project, so use the same name as the gateway key:\n  %s:%s\n", project, hash)
+		}
 		return
 	}
 	key, hash, err := auth.Generate()
@@ -374,28 +385,33 @@ func run() error {
 		WriteTimeout:      10 * time.Second,
 	}
 
-	// The read-only API runs on its own port and needs the database.
+	// The read-only API and dashboard run on their own port. Live status needs
+	// no database; incidents and usage do.
 	var apiSrv *http.Server
 	if cfg.APIListen != "" {
-		if st == nil {
-			logger.Warn("the API needs the database: BELLWETHER_API_LISTEN is ignored")
+		// Pass the store only when there is one: a nil *store.Store inside the
+		// interface would look non-nil to the API and crash on first use.
+		var apiStore api.Store
+		if st != nil {
+			apiStore = st
 		} else {
-			apiSrv = &http.Server{
-				Addr: cfg.APIListen,
-				Handler: api.New(api.Options{
-					Store:         st,
-					Guard:         grd,
-					Static:        dashboard.Handler(),
-					Auth:          auth.NewReadStore(readKeys),
-					AuthDisabled:  cfg.AuthDisabled,
-					AllowedOrigin: cfg.APIAllowedOrigin,
-					Logger:        logger,
-				}),
-				ReadHeaderTimeout: 5 * time.Second,
-				WriteTimeout:      15 * time.Second,
-				IdleTimeout:       60 * time.Second,
-				MaxHeaderBytes:    16 << 10,
-			}
+			logger.Info("dashboard history is off without a database (BELLWETHER_DATABASE_URL); live status still works")
+		}
+		apiSrv = &http.Server{
+			Addr: cfg.APIListen,
+			Handler: api.New(api.Options{
+				Store:         apiStore,
+				Guard:         grd,
+				Static:        dashboard.Handler(),
+				Auth:          auth.NewReadStore(readKeys),
+				AuthDisabled:  cfg.AuthDisabled,
+				AllowedOrigin: cfg.APIAllowedOrigin,
+				Logger:        logger,
+			}),
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    16 << 10,
 		}
 	}
 

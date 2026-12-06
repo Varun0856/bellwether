@@ -90,7 +90,7 @@ func TestDemoKeysAreValidAndDistinct(t *testing.T) {
 		t.Fatalf("gateway keys: %v %v", gw, err)
 	}
 	rd, err := auth.ParseKeys(ReadKeysEnv())
-	if err != nil || len(rd) != len(Projects) {
+	if err != nil || len(rd) != len(Projects)+1 {
 		t.Fatalf("read keys: %v %v", rd, err)
 	}
 	gws, rds := auth.NewStore(gw), auth.NewReadStore(rd)
@@ -109,6 +109,13 @@ func TestDemoKeysAreValidAndDistinct(t *testing.T) {
 	}
 	if len(seen) != len(Projects) {
 		t.Fatal("each project needs its own key")
+	}
+	if name, ok := rds.Authenticate(AllReadKey()); !ok || name != auth.AllProjects {
+		t.Errorf("all-projects read key: %q %v", name, ok)
+	}
+
+	if _, ok := gws.Authenticate(AllReadKey()); ok {
+		t.Error("the all-projects read key must not work on the gateway")
 	}
 }
 
