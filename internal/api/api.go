@@ -56,8 +56,13 @@ type Options struct {
 	AuthDisabled bool
 	// AllowedOrigin is the one browser origin allowed to call the API
 	// (CORS), such as https://dashboard.example.com. Empty means none.
-	AllowedOrigin string
-	Logger        *slog.Logger
+	// Limiter answers 429 to addresses that keep sending wrong keys. Nil means
+	// no limit. ClientIPHeader is the header your reverse proxy fills with the
+	// caller's address (see auth.ClientIP).
+	Limiter        *auth.FailureLimiter
+	ClientIPHeader string
+	AllowedOrigin  string
+	Logger         *slog.Logger
 }
 
 // Handler serves the API.
@@ -109,6 +114,15 @@ func (h *Handler) project(w http.ResponseWriter, r *http.Request) (project strin
 	}
 	name, found := h.opts.Auth.Authenticate(r.Header.Get(KeyHeader))
 	if !found {
+		if wait, limited := h.opts.Limiter.Fail(auth.ClientIP(r, h.opts.ClientIPHeader)); limited {
+			secs := int((wait + time.Second - 1) / time.Second)
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "too many invalid keys from this address; wait before trying again")
+			return "", false
+		}
 		writeError(w, http.StatusUnauthorized, "missing or invalid "+KeyHeader)
 		return "", false
 	}

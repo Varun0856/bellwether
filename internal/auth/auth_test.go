@@ -74,3 +74,63 @@ func TestReadKeysAndGatewayKeysAreNotInterchangeable(t *testing.T) {
 		t.Fatal("a store must only accept keys with its own prefix")
 	}
 }
+
+func TestParseKeysAcceptsLinesAndComments(t *testing.T) {
+	h1, h2 := Hash("a"), Hash("b")
+	spec := "# production keys\nprod:" + h1 + "   # the main one\n\n staging:" + h2 + ",\n"
+	got, err := ParseKeys(spec)
+	if err != nil || len(got) != 2 || got[h1] != "prod" || got[h2] != "staging" {
+		t.Fatalf("got %v %v", got, err)
+	}
+	if got, err := ParseKeys("# only a comment\n"); err != nil || len(got) != 0 {
+		t.Fatalf("comment-only file: %v %v", got, err)
+	}
+}
+
+func TestReplaceSwapsKeysAndCopiesTheMap(t *testing.T) {
+	k1, h1, _ := Generate()
+	k2, h2, _ := Generate()
+	in := map[string]string{h1: "one"}
+	s := NewStore(in)
+	in[h2] = "two" // changing the caller's map must not change the store
+	if _, ok := s.Authenticate(k2); ok {
+		t.Fatal("the store must not share the caller's map")
+	}
+	s.Replace(map[string]string{h2: "two"})
+	if _, ok := s.Authenticate(k1); ok {
+		t.Error("a replaced key must stop working")
+	}
+	if name, ok := s.Authenticate(k2); !ok || name != "two" || s.Len() != 1 {
+		t.Errorf("new key: %q %v len %d", name, ok, s.Len())
+	}
+	snap := s.Snapshot()
+	snap["x"] = "y"
+	if s.Len() != 1 {
+		t.Error("a snapshot must be a copy")
+	}
+}
+
+func TestReplaceWhileAuthenticatingIsRaceFree(t *testing.T) {
+	k, h, _ := Generate()
+	s := NewStore(map[string]string{h: "p"})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				s.Replace(map[string]string{h: "p"})
+			}
+		}
+	}()
+	for i := 0; i < 20000; i++ {
+		if _, ok := s.Authenticate(k); !ok {
+			t.Fatal("a key present in every version must always pass")
+		}
+	}
+	close(stop)
+	<-done
+}

@@ -19,6 +19,7 @@ import (
 
 // modelName is deliberately strict: the name goes straight into an API request.
 var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var headerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
 
 // Config is the full gateway configuration.
 type Config struct {
@@ -55,6 +56,18 @@ type Config struct {
 	AnthropicAPIKey string
 	// PostmortemModel is the model that writes postmortems.
 	PostmortemModel string
+	// KeysFile and ReadKeysFile are optional files of name:hash lines that are
+	// re-read when they change, so keys can be added or revoked without a
+	// restart. They add to BELLWETHER_KEYS and BELLWETHER_READ_KEYS.
+	KeysFile     string
+	ReadKeysFile string
+	// ClientIPHeader is the header a reverse proxy fills with the caller's
+	// address, used to rate-limit wrong keys per caller. Empty uses the
+	// connection address.
+	ClientIPHeader string
+	// AuthFailLimit is how many wrong keys one address may send per minute
+	// before it is answered 429. Zero turns the limit off (default 30).
+	AuthFailLimit int
 	// APIListen is where the read-only API listens, such as 127.0.0.1:9091.
 	// Empty turns the API off.
 	// EventsRetention is how long call records are kept (default 90 days, the
@@ -90,6 +103,22 @@ func Load(getenv func(string) string) (*Config, error) {
 	var err error
 	if c.AuthDisabled, err = boolean(getenv, "BELLWETHER_AUTH_DISABLED"); err != nil {
 		return nil, err
+	}
+	c.KeysFile = strings.TrimSpace(getenv("BELLWETHER_KEYS_FILE"))
+	c.ReadKeysFile = strings.TrimSpace(getenv("BELLWETHER_READ_KEYS_FILE"))
+	if v := strings.TrimSpace(getenv("BELLWETHER_CLIENT_IP_HEADER")); v != "" {
+		if !headerName.MatchString(v) {
+			return nil, errors.New("BELLWETHER_CLIENT_IP_HEADER must be a header name such as X-Forwarded-For")
+		}
+		c.ClientIPHeader = v
+	}
+	c.AuthFailLimit = 30
+	if v := strings.TrimSpace(getenv("BELLWETHER_AUTH_FAIL_LIMIT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 1_000_000 {
+			return nil, errors.New("BELLWETHER_AUTH_FAIL_LIMIT must be a whole number from 0 (off) to 1000000")
+		}
+		c.AuthFailLimit = n
 	}
 	if c.EventsRetention, err = retentionDays(getenv, "BELLWETHER_EVENTS_RETENTION_DAYS", 90); err != nil {
 		return nil, err

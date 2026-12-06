@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 )
 
 const (
@@ -48,10 +49,12 @@ func Hash(key string) string {
 
 // Store maps key hashes to the name of the project that owns the key. A store
 // only accepts keys of one kind, so a read key can never pass as a gateway key
-// or the other way round.
+// or the other way round. The key set can be replaced while requests are being
+// authenticated (see Replace), which is how keys are added and revoked without
+// a restart.
 type Store struct {
 	prefix string
-	byHash map[string]string
+	byHash atomic.Pointer[map[string]string]
 }
 
 // NewStore builds a store of gateway keys from a hash -> name map.
@@ -61,22 +64,40 @@ func NewStore(byHash map[string]string) *Store { return newStore(Prefix, byHash)
 func NewReadStore(byHash map[string]string) *Store { return newStore(ReadPrefix, byHash) }
 
 func newStore(prefix string, byHash map[string]string) *Store {
+	s := &Store{prefix: prefix}
+	s.Replace(byHash)
+	return s
+}
+
+// Replace swaps in a new key set. Requests already being authenticated see
+// either the old set or the new one, never a mix. The map is copied.
+func (s *Store) Replace(byHash map[string]string) {
 	cp := make(map[string]string, len(byHash))
 	for h, n := range byHash {
 		cp[h] = n
 	}
-	return &Store{prefix: prefix, byHash: cp}
+	s.byHash.Store(&cp)
+}
+
+// Snapshot returns a copy of the current hash -> name map.
+func (s *Store) Snapshot() map[string]string {
+	cur := *s.byHash.Load()
+	cp := make(map[string]string, len(cur))
+	for h, n := range cur {
+		cp[h] = n
+	}
+	return cp
 }
 
 // Len reports how many keys are configured.
-func (s *Store) Len() int { return len(s.byHash) }
+func (s *Store) Len() int { return len(*s.byHash.Load()) }
 
 // Authenticate returns the project name for a presented key.
 func (s *Store) Authenticate(key string) (name string, ok bool) {
 	if !strings.HasPrefix(key, s.prefix) || len(key) > 128 {
 		return "", false
 	}
-	name, ok = s.byHash[Hash(key)]
+	name, ok = (*s.byHash.Load())[Hash(key)]
 	return name, ok
 }
 
@@ -86,9 +107,18 @@ func (s *Store) Authenticate(key string) (name string, ok bool) {
 const AllProjects = "*"
 
 // ParseKeys parses "name:sha256hex,name2:sha256hex" into a hash -> name map.
+// Entries may also be on separate lines, and everything after a # on a line is
+// a comment, so the same parser reads a keys file.
 func ParseKeys(spec string) (map[string]string, error) {
+	var lines []string
+	for _, line := range strings.Split(spec, "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		lines = append(lines, line)
+	}
 	out := map[string]string{}
-	for _, part := range strings.Split(spec, ",") {
+	for _, part := range strings.Split(strings.Join(lines, ","), ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue

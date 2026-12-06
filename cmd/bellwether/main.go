@@ -195,16 +195,36 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("BELLWETHER_KEYS: %w", err)
 	}
-	if err := cfg.SetKeys(keys); err != nil {
+	gwKeys := auth.NewStore(keys)
+	var reloaders []*auth.Reloader
+	if cfg.KeysFile != "" {
+		rl := &auth.Reloader{Store: gwKeys, Static: keys, Path: cfg.KeysFile, Log: logger}
+		if err := rl.Load(); err != nil {
+			return fmt.Errorf("BELLWETHER_KEYS_FILE: %w", err)
+		}
+		reloaders = append(reloaders, rl)
+	}
+	if err := cfg.SetKeys(gwKeys.Snapshot()); err != nil {
 		return err
 	}
+
 	readKeys, err := auth.ParseKeys(os.Getenv("BELLWETHER_READ_KEYS"))
 	if err != nil {
 		return fmt.Errorf("BELLWETHER_READ_KEYS: %w", err)
 	}
-	if cfg.APIListen != "" && !cfg.AuthDisabled && len(readKeys) == 0 {
-		return errors.New("BELLWETHER_API_LISTEN is set but BELLWETHER_READ_KEYS is empty: run `bellwether keygen read`")
+	readStore := auth.NewReadStore(readKeys)
+	if cfg.ReadKeysFile != "" {
+		rl := &auth.Reloader{Store: readStore, Static: readKeys, Path: cfg.ReadKeysFile, Log: logger}
+		if err := rl.Load(); err != nil {
+			return fmt.Errorf("BELLWETHER_READ_KEYS_FILE: %w", err)
+		}
+		reloaders = append(reloaders, rl)
 	}
+	if cfg.APIListen != "" && !cfg.AuthDisabled && readStore.Len() == 0 {
+		return errors.New("BELLWETHER_API_LISTEN is set but there are no read keys: run `bellwether keygen read` and set BELLWETHER_READ_KEYS or BELLWETHER_READ_KEYS_FILE")
+	}
+	gwLimiter := auth.NewFailureLimiter(cfg.AuthFailLimit, time.Minute)
+	apiLimiter := auth.NewFailureLimiter(cfg.AuthFailLimit, time.Minute)
 	if cfg.AuthDisabled {
 		logger.Warn("authentication is disabled; use this for local development only")
 	}
@@ -254,6 +274,10 @@ func run() error {
 	// Background jobs share one context that ends when shutdown begins.
 	bg, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
+
+	startKeyReloaders(bg, reg, reloaders)
+	reg.Describe("bellwether_auth_rate_limited", "Wrong-key requests answered 429 because one address sent too many.")
+	reg.Gauge("bellwether_auth_rate_limited", func() int64 { return gwLimiter.Limited() + apiLimiter.Limited() })
 
 	if st != nil {
 		// Keeps the database link healthy without ever blocking traffic. The
@@ -359,7 +383,9 @@ func run() error {
 
 	gw := gateway.New(gateway.Options{
 		Upstreams:             cfg.Upstreams,
-		Auth:                  auth.NewStore(cfg.Keys),
+		Auth:                  gwKeys,
+		AuthLimiter:           gwLimiter,
+		ClientIPHeader:        cfg.ClientIPHeader,
 		AuthDisabled:          cfg.AuthDisabled,
 		Prices:                prices,
 		Bus:                   bus,
@@ -414,13 +440,15 @@ func run() error {
 		apiSrv = &http.Server{
 			Addr: cfg.APIListen,
 			Handler: api.New(api.Options{
-				Store:         apiStore,
-				Guard:         grd,
-				Static:        dashboard.Handler(),
-				Auth:          auth.NewReadStore(readKeys),
-				AuthDisabled:  cfg.AuthDisabled,
-				AllowedOrigin: cfg.APIAllowedOrigin,
-				Logger:        logger,
+				Store:          apiStore,
+				Guard:          grd,
+				Static:         dashboard.Handler(),
+				Auth:           readStore,
+				Limiter:        apiLimiter,
+				ClientIPHeader: cfg.ClientIPHeader,
+				AuthDisabled:   cfg.AuthDisabled,
+				AllowedOrigin:  cfg.APIAllowedOrigin,
+				Logger:         logger,
 			}),
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      15 * time.Second,

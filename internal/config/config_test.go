@@ -233,3 +233,26 @@ func TestRetentionDefaultsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthSettings(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil || c.AuthFailLimit != 30 || c.ClientIPHeader != "" || c.KeysFile != "" {
+		t.Fatalf("defaults: %v %+v", err, c)
+	}
+	c, err = Load(env(map[string]string{
+		"BELLWETHER_AUTH_FAIL_LIMIT": "0", "BELLWETHER_CLIENT_IP_HEADER": "X-Forwarded-For",
+		"BELLWETHER_KEYS_FILE": "/etc/bw/keys", "BELLWETHER_READ_KEYS_FILE": "/etc/bw/read",
+	}))
+	if err != nil || c.AuthFailLimit != 0 || c.ClientIPHeader != "X-Forwarded-For" ||
+		c.KeysFile != "/etc/bw/keys" || c.ReadKeysFile != "/etc/bw/read" {
+		t.Fatalf("explicit: %v %+v", err, c)
+	}
+	for k, v := range map[string]string{
+		"BELLWETHER_AUTH_FAIL_LIMIT":  "-1",
+		"BELLWETHER_CLIENT_IP_HEADER": "X Forwarded\r\nEvil: 1",
+	} {
+		if _, err := Load(env(map[string]string{k: v})); err == nil {
+			t.Errorf("%s=%q must be rejected", k, v)
+		}
+	}
+}

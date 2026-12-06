@@ -335,3 +335,19 @@ func TestHistoryNeedsADatabaseButStatusDoesNot(t *testing.T) {
 		t.Errorf("status: %d", w.Code)
 	}
 }
+
+func TestAPIWrongKeysAreLimitedButTheRightKeyIsNever(t *testing.T) {
+	h := setup(t, &fakeStore{}, func(o *Options) { o.Limiter = auth.NewFailureLimiter(2, time.Minute) })
+	for i := 1; i <= 2; i++ {
+		if w := get(h, "/v1/incidents", "bw_read_wrong"); w.Code != 401 {
+			t.Fatalf("failure %d: %d", i, w.Code)
+		}
+	}
+	w := get(h, "/v1/incidents", "bw_read_wrong")
+	if w.Code != 429 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("3rd wrong key: %d retry-after %q", w.Code, w.Header().Get("Retry-After"))
+	}
+	if w := get(h, "/v1/incidents", key); w.Code != 200 {
+		t.Fatalf("the right key must still work: %d", w.Code)
+	}
+}

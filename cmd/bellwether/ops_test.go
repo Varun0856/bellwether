@@ -50,6 +50,8 @@ func TestDemoIgnoresTheOperatorsRealSettings(t *testing.T) {
 		"BELLWETHER_MAX_CONCURRENT":      "1",
 		"BELLWETHER_LISTEN":              "127.0.0.1:18080",
 		"BELLWETHER_SLACK_WEBHOOK_URL":   "https://hooks.slack.com/services/T/B/X",
+		"BELLWETHER_KEYS_FILE":           "/etc/bellwether/keys",
+		"BELLWETHER_READ_KEYS_FILE":      "/etc/bellwether/read-keys",
 	} {
 		t.Setenv(k, v)
 	}
@@ -65,6 +67,8 @@ func TestDemoIgnoresTheOperatorsRealSettings(t *testing.T) {
 		"BELLWETHER_PROJECT_BUDGETS_USD": demo.ProjectBudget + ":" + demo.BudgetUSD,
 		"BELLWETHER_LOOP_THRESHOLD":      "5",
 		"BELLWETHER_MAX_CONCURRENT":      "",
+		"BELLWETHER_KEYS_FILE":           "",
+		"BELLWETHER_READ_KEYS_FILE":      "",
 	}
 	for k, v := range want {
 		if got := os.Getenv(k); got != v {

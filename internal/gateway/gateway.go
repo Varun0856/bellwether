@@ -48,11 +48,17 @@ type Options struct {
 	Upstreams    map[string]*url.URL
 	Auth         *auth.Store
 	AuthDisabled bool
-	Prices       *pricing.Table
-	Bus          *events.Bus
-	Metrics      *metrics.Registry
-	Logger       *slog.Logger
-	MaxBodyBytes int64
+	// AuthLimiter answers 429 to addresses that keep sending wrong keys.
+	// Nil means no limit. Correct keys are never limited.
+	AuthLimiter *auth.FailureLimiter
+	// ClientIPHeader names the header your reverse proxy fills with the
+	// caller's address, used only to tell callers apart for AuthLimiter.
+	ClientIPHeader string
+	Prices         *pricing.Table
+	Bus            *events.Bus
+	Metrics        *metrics.Registry
+	Logger         *slog.Logger
+	MaxBodyBytes   int64
 	// ResponseHeaderTimeout bounds waiting for upstream response headers.
 	ResponseHeaderTimeout time.Duration
 	// Transport overrides the upstream transport (tests).
@@ -210,6 +216,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !g.opts.AuthDisabled {
 		name, ok := g.opts.Auth.Authenticate(r.Header.Get(KeyHeader))
 		if !ok {
+			if wait, limited := g.opts.AuthLimiter.Fail(auth.ClientIP(r, g.opts.ClientIPHeader)); limited {
+				w.Header().Set("Retry-After", strconv.Itoa(retrySeconds(wait)))
+				writeError(w, http.StatusTooManyRequests, "bellwether_too_many_failures",
+					"Too many invalid keys from this address. Wait before trying again.")
+				return
+			}
 			g.opts.Metrics.Add("bellwether_auth_failures_total", 1)
 			writeError(w, http.StatusUnauthorized, "bellwether_invalid_key",
 				"Missing or invalid "+KeyHeader+" header.")
@@ -423,4 +435,13 @@ func writeError(w http.ResponseWriter, status int, kind, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(`{"error":{"type":"` + kind + `","message":"` + msg + `"}}`))
+}
+
+// retrySeconds rounds a wait up to whole seconds, at least 1, for Retry-After.
+func retrySeconds(d time.Duration) int {
+	secs := int((d + time.Second - 1) / time.Second)
+	if secs < 1 {
+		return 1
+	}
+	return secs
 }

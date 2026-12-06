@@ -7,9 +7,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
+	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/demo"
+	"github.com/Varun0856/bellwether/internal/metrics"
 )
 
 // localAddr turns a listen address into one a client on this machine can dial:
@@ -75,6 +79,10 @@ func applyDemoEnv(providerURL string) {
 		"BELLWETHER_LOOP_COOLDOWN":           "1m",
 		"BELLWETHER_MAX_CONCURRENT":          "",
 		"BELLWETHER_PRICES_FILE":             "",
+		"BELLWETHER_KEYS_FILE":               "",
+		"BELLWETHER_READ_KEYS_FILE":          "",
+		"BELLWETHER_AUTH_FAIL_LIMIT":         "",
+		"BELLWETHER_CLIENT_IP_HEADER":        "",
 	} {
 		os.Setenv(k, v)
 	}
@@ -156,4 +164,51 @@ func waitReady(ctx context.Context, url string, timeout time.Duration) bool {
 		}
 	}
 	return false
+}
+
+// startKeyReloaders watches each keys file for changes and also reloads all of
+// them at once on SIGHUP (kill -HUP <pid>). It does nothing when no file is set.
+func startKeyReloaders(ctx context.Context, reg *metrics.Registry, reloaders []*auth.Reloader) {
+	if len(reloaders) == 0 {
+		return
+	}
+	nudges := make([]chan struct{}, len(reloaders))
+	for i, rl := range reloaders {
+		nudges[i] = make(chan struct{}, 1)
+		go rl.Run(ctx, nudges[i])
+	}
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		defer signal.Stop(hup)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				for _, n := range nudges {
+					select {
+					case n <- struct{}{}:
+					default: // a reload is already pending
+					}
+				}
+			}
+		}
+	}()
+	reg.Describe("bellwether_keys_reloads", "Times a keys file changed and was applied.")
+	reg.Describe("bellwether_keys_reload_failures", "Keys file reloads refused because the file was unreadable, invalid or empty.")
+	reg.Gauge("bellwether_keys_reloads", func() int64 {
+		var n int64
+		for _, rl := range reloaders {
+			n += rl.Reloads()
+		}
+		return n
+	})
+	reg.Gauge("bellwether_keys_reload_failures", func() int64 {
+		var n int64
+		for _, rl := range reloaders {
+			n += rl.Failures()
+		}
+		return n
+	})
 }
