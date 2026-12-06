@@ -214,3 +214,22 @@ func TestMaxConcurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestRetentionDefaultsAndValidation(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EventsRetention != 90*24*time.Hour || cfg.IncidentsRetention != 365*24*time.Hour {
+		t.Fatalf("defaults: %v %v", cfg.EventsRetention, cfg.IncidentsRetention)
+	}
+	cfg, err = Load(env(map[string]string{"BELLWETHER_EVENTS_RETENTION_DAYS": "0", "BELLWETHER_INCIDENTS_RETENTION_DAYS": "30"}))
+	if err != nil || cfg.EventsRetention != 0 || cfg.IncidentsRetention != 30*24*time.Hour {
+		t.Fatalf("explicit: %v %+v", err, cfg)
+	}
+	for _, bad := range []string{"-1", "abc", "3651", "1.5", "36500000000"} {
+		if _, err := Load(env(map[string]string{"BELLWETHER_EVENTS_RETENTION_DAYS": bad})); err == nil {
+			t.Errorf("%q must be rejected", bad)
+		}
+	}
+}

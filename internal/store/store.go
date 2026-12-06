@@ -38,8 +38,10 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open connects to Postgres and checks the connection.
-func Open(ctx context.Context, dsn string) (*Store, error) {
+// New prepares a connection pool without contacting the database, so a
+// database that is down at startup does not stop Bellwether from starting.
+// Connections are made on first use and re-made after failures.
+func New(dsn string) (*Store, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -47,15 +49,26 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	db.SetMaxOpenConns(5)
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(30 * time.Minute)
-
-	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := db.PingContext(pingCtx); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("connect to database: %w", err)
-	}
 	return &Store{db: db}, nil
 }
+
+// Open is New plus a check that the database answers.
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	s, err := New(dsn)
+	if err != nil {
+		return nil, err
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := s.Ping(pingCtx); err != nil {
+		_ = s.db.Close()
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+	return s, nil
+}
+
+// Ping checks that the database answers right now.
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
 // Close releases the connection pool.
 func (s *Store) Close() error { return s.db.Close() }
@@ -212,13 +225,22 @@ func (s *Store) insertBatch(ctx context.Context, evs []events.Event) error {
 }
 
 // SpendSince returns each project's total spend in micro-USD from events at or
-// after since. The guard uses it on startup to restore today's budgets.
+// after since.
 func (s *Store) SpendSince(ctx context.Context, since time.Time) (map[string]int64, error) {
+	return s.SpendBetween(ctx, since, time.Now().Add(24*time.Hour))
+}
+
+// SpendBetween returns each project's total spend in micro-USD from events
+// with from <= time < until. At startup the guard restores spend from before
+// this process began (until = start time): events recorded since then are
+// already counted in memory, and counting them again would block a project
+// too early.
+func (s *Store) SpendBetween(ctx context.Context, from, until time.Time) (map[string]int64, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT project, SUM(cost_micros)::bigint
-		FROM events
-		WHERE time >= $1 AND cost_micros > 0
-		GROUP BY project`, since)
+        SELECT project, SUM(cost_micros)::bigint
+        FROM events
+        WHERE time >= $1 AND time < $2 AND cost_micros > 0
+        GROUP BY project`, from, until)
 	if err != nil {
 		return nil, fmt.Errorf("query spend: %w", err)
 	}

@@ -57,7 +57,13 @@ type Config struct {
 	PostmortemModel string
 	// APIListen is where the read-only API listens, such as 127.0.0.1:9091.
 	// Empty turns the API off.
-	APIListen string
+	// EventsRetention is how long call records are kept (default 90 days, the
+	// longest range the API serves). Zero keeps them forever.
+	EventsRetention time.Duration
+	// IncidentsRetention is how long incidents and postmortems are kept
+	// (default 365 days). Zero keeps them forever.
+	IncidentsRetention time.Duration
+	APIListen          string
 	// APIAllowedOrigin is the one browser origin allowed to call the API.
 	APIAllowedOrigin string
 	// MaxConcurrent is how many calls one project may have in flight at once.
@@ -83,6 +89,12 @@ func Load(getenv func(string) string) (*Config, error) {
 
 	var err error
 	if c.AuthDisabled, err = boolean(getenv, "BELLWETHER_AUTH_DISABLED"); err != nil {
+		return nil, err
+	}
+	if c.EventsRetention, err = retentionDays(getenv, "BELLWETHER_EVENTS_RETENTION_DAYS", 90); err != nil {
+		return nil, err
+	}
+	if c.IncidentsRetention, err = retentionDays(getenv, "BELLWETHER_INCIDENTS_RETENTION_DAYS", 365); err != nil {
 		return nil, err
 	}
 	c.APIListen = strings.TrimSpace(getenv("BELLWETHER_API_LISTEN"))
@@ -270,4 +282,18 @@ func isLoopback(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// retentionDays reads a whole number of days (0 = keep forever) as a duration.
+// The ceiling stops a typo like 36500000 from overflowing time.Duration.
+func retentionDays(getenv func(string) string, key string, def int) (time.Duration, error) {
+	days := def
+	if v := strings.TrimSpace(getenv(key)); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 3650 {
+			return 0, fmt.Errorf("%s must be a whole number of days from 0 (keep forever) to 3650", key)
+		}
+		days = n
+	}
+	return time.Duration(days) * 24 * time.Hour, nil
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/config"
 	"github.com/Varun0856/bellwether/internal/dashboard"
+	"github.com/Varun0856/bellwether/internal/dbwatch"
 	"github.com/Varun0856/bellwether/internal/events"
 	"github.com/Varun0856/bellwether/internal/explain"
 	"github.com/Varun0856/bellwether/internal/gateway"
@@ -153,55 +154,33 @@ func warnUnknownBudgets(logger *slog.Logger, cfg *config.Config) {
 	}
 }
 
-// connectStore opens the database and applies migrations.
-//
-// A database problem must never stop agent traffic, so by default a failure
-// here is logged and the gateway starts without persistence (nil store, nil
-// error). Only when the operator sets BELLWETHER_REQUIRE_DATABASE does it
-// return an error, and then the gateway refuses to start.
+// connectStore prepares the database connection. Without BELLWETHER_REQUIRE_DATABASE
+// it never fails because the database is down: the gateway starts anyway and the
+// database watcher keeps trying in the background. With it set, the database must
+// answer and migrate at startup, or the gateway refuses to start.
 func connectStore(cfg *config.Config, logger *slog.Logger) (*store.Store, error) {
 	if cfg.DatabaseURL == "" {
 		logger.Info("persistence disabled (BELLWETHER_DATABASE_URL not set): history and budgets are lost on restart")
 		return nil, nil
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	st, err := store.Open(ctx, cfg.DatabaseURL)
-	if err == nil {
-		if err = st.Migrate(ctx); err != nil {
-			_ = st.Close()
-			st = nil
-		}
-	}
-	if err != nil {
-		if cfg.RequireDatabase {
+	if cfg.RequireDatabase {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		st, err := store.Open(ctx, cfg.DatabaseURL)
+		if err != nil {
 			return nil, fmt.Errorf("database: %w", err)
 		}
-		logger.Error("database unavailable: running WITHOUT persistence, budgets start from zero",
-			"error", err.Error())
-		return nil, nil
+		if err := st.Migrate(ctx); err != nil {
+			_ = st.Close()
+			return nil, fmt.Errorf("database: %w", err)
+		}
+		return st, nil
 	}
-	logger.Info("database connected, migrations applied")
-	return st, nil
-}
-
-// restoreSpend reloads today's spend so a restart does not reset budgets.
-func restoreSpend(st *store.Store, grd *guard.Guard, logger *slog.Logger) {
-	if st == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	spent, err := st.SpendSince(ctx, grd.TodayStart())
+	st, err := store.New(cfg.DatabaseURL) // does not connect yet
 	if err != nil {
-		logger.Error("could not restore today's spend: budgets start from zero", "error", err.Error())
-		return
+		return nil, fmt.Errorf("database: %w", err)
 	}
-	grd.Restore(spent)
-	logger.Info("restored today's spend", "projects", len(spent))
+	return st, nil
 }
 
 func run() error {
@@ -261,14 +240,6 @@ func run() error {
 		reg.Gauge("bellwether_db_events_failed", writer.Failed)
 		reg.Gauge("bellwether_db_events_dropped", writer.Dropped)
 	}
-	if cfg.DatabaseURL != "" {
-		up := int64(0)
-		if st != nil {
-			up = 1
-		}
-		reg.Describe("bellwether_database_up", "1 if the database was connected at startup.")
-		reg.Gauge("bellwether_database_up", func() int64 { return up })
-	}
 
 	bus := events.NewBus(cfg.EventBuffer, sinks...)
 	bus.Start()
@@ -279,7 +250,50 @@ func run() error {
 		Cooldown:      cfg.LoopCooldown,
 		MaxConcurrent: cfg.MaxConcurrent,
 	})
-	restoreSpend(st, grd, logger) // before any traffic is accepted
+
+	// Background jobs share one context that ends when shutdown begins.
+	bg, stopBackground := context.WithCancel(context.Background())
+	defer stopBackground()
+
+	if st != nil {
+		// Keeps the database link healthy without ever blocking traffic. The
+		// first check runs now, so a healthy database restores today's spend
+		// before any call is accepted; if it is down, the watcher retries.
+		watcher := dbwatch.New(st, grd, dbwatch.Options{Started: time.Now(), Logger: logger})
+		first, cancelFirst := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = watcher.Step(first) // failure is logged by the watcher
+		cancelFirst()
+		go watcher.Run(bg)
+
+		reg.Describe("bellwether_database_up", "1 if the last database check succeeded.")
+		reg.Describe("bellwether_database_outages", "Times the database stopped answering after working.")
+		reg.Gauge("bellwether_database_up", func() int64 {
+			if watcher.Up() {
+				return 1
+			}
+			return 0
+		})
+		reg.Gauge("bellwether_database_outages", watcher.Outages)
+
+		// Delete old rows so the database does not grow forever. It waits until
+		// the database is set up.
+		retention := &store.Retention{DB: st, Events: cfg.EventsRetention, Incidents: cfg.IncidentsRetention, Log: logger}
+		reg.Describe("bellwether_retention_events_deleted", "Old call records deleted by the retention job.")
+		reg.Describe("bellwether_retention_failures", "Retention passes that failed.")
+		reg.Gauge("bellwether_retention_events_deleted", retention.EventsDeleted)
+		reg.Gauge("bellwether_retention_failures", retention.Failures)
+		go func() {
+			for !watcher.Ready() {
+				select {
+				case <-bg.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
+			}
+			retention.Run(bg)
+		}()
+		logger.Info("retention", "events", cfg.EventsRetention.String(), "incidents", cfg.IncidentsRetention.String())
+	}
 	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold,
 		"loop_cooldown", cfg.LoopCooldown.String(), "max_concurrent", cfg.MaxConcurrent)
 	var slack *notify.Slack
@@ -447,6 +461,7 @@ func run() error {
 	// stop calls -> event queue -> database writer -> explain worker (reads the
 	// saved events) -> Slack (carries its last messages) -> database.
 	logger.Info("shutting down: finishing in-flight calls")
+	stopBackground()
 	close(shuttingDown)
 	ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 	defer done()
