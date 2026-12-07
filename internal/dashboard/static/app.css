@@ -141,3 +141,13 @@ th { color: var(--muted); font-weight: 600; }
   .bar { padding: 12px 14px; }
   .updated { display: none; }
 }
+
+/* Demo buttons */
+.try-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.try-item { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+.try-item p { margin: 8px 0 0; }
+.try-btn { padding: 9px 14px; font: 600 14px var(--sans); background: var(--ink); color: var(--bg); border: 0; border-radius: 6px; cursor: pointer; }
+.try-btn:disabled { opacity: .55; cursor: progress; }
+.try-btn:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
+.try-result { min-height: 1.5em; margin: 12px 0 0; font-weight: 600; }
+.small { font-size: 13px; }

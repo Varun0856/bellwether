@@ -1,20 +1,26 @@
+# Everyday commands. Run `make help`.
+BIN := bin/bellwether
+PG_URL := postgres://postgres:bw@localhost:5433/bellwether?sslmode=disable
 
-.PHONY: test build run docker fmt demo
+.PHONY: help build test selftest demo db db-stop
 
-test:
-	go vet ./... && go test -race -count=1 ./...
+help: ## list commands
+	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/'
 
-build:
-	CGO_ENABLED=0 go build -trimpath -o bin/bellwether ./cmd/bellwether
+build: ## compile to bin/bellwether
+	go build -o $(BIN) ./cmd/bellwether
 
-run: build
-	BELLWETHER_AUTH_DISABLED=true ./bin/bellwether
+test: ## unit tests (race detector on)
+	go test -race ./...
 
-docker:
-	docker build -t bellwether:dev .
+selftest: build ## start the real gateway and check everything works
+	$(BIN) selftest
 
-fmt:
-	gofmt -w .
+demo: build ## demo with a browser dashboard (uses the database from `make db`)
+	BELLWETHER_DATABASE_URL='$(PG_URL)' $(BIN) demo
 
-demo: build
-	./bin/bellwether demo
+db: ## start a throwaway Postgres in Docker on :5433
+	docker run -d --name bellwether-pg -e POSTGRES_PASSWORD=bw -e POSTGRES_DB=bellwether -p 5433:5432 postgres:16
+
+db-stop: ## remove that Postgres (its data is deleted)
+	docker rm -f bellwether-pg

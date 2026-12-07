@@ -77,6 +77,17 @@ func TestRequiresKey(t *testing.T) {
 	}
 }
 
+func TestGatewayKeysCannotReadTheAPI(t *testing.T) {
+	// Even a gateway key whose hash is registered as a read key is refused,
+	// because the read store only accepts the bw_read_ prefix.
+	h := setup(t, &fakeStore{}, func(o *Options) {
+		o.Auth = auth.NewReadStore(map[string]string{auth.Hash(liveKey): "myproject"})
+	})
+	if w := get(h, "/v1/incidents", liveKey); w.Code != 401 {
+		t.Fatalf("a bw_live_ key must not read the API, got %d", w.Code)
+	}
+}
+
 func TestKeyOnlySeesItsOwnProject(t *testing.T) {
 	st := &fakeStore{}
 	h := setup(t, st, nil)
@@ -233,17 +244,6 @@ func TestCORS(t *testing.T) {
 	}
 }
 
-func TestGatewayKeysCannotReadTheAPI(t *testing.T) {
-	// Even a gateway key whose hash is registered as a read key is refused,
-	// because the read store only accepts the bw_read_ prefix.
-	h := setup(t, &fakeStore{}, func(o *Options) {
-		o.Auth = auth.NewReadStore(map[string]string{auth.Hash(liveKey): "myproject"})
-	})
-	if w := get(h, "/v1/incidents", liveKey); w.Code != 401 {
-		t.Fatalf("a bw_live_ key must not read the API, got %d", w.Code)
-	}
-}
-
 type fakeGuard struct{ gotProject string }
 
 func (f *fakeGuard) Status(project string) []guard.ProjectStatus {
@@ -349,5 +349,25 @@ func TestAPIWrongKeysAreLimitedButTheRightKeyIsNever(t *testing.T) {
 	}
 	if w := get(h, "/v1/incidents", key); w.Code != 200 {
 		t.Fatalf("the right key must still work: %d", w.Code)
+	}
+}
+
+// Mounting the demo buttons beside the dashboard's "GET /" once panicked at
+// startup with a route conflict. Building the handler is the test.
+func TestDemoControlsCanBeMountedBesideTheDashboard(t *testing.T) {
+	demo := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	static := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := New(Options{AuthDisabled: true, Demo: demo, Static: static})
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/", 200}, {http.MethodGet, "/demo/actions", 418}, {http.MethodPost, "/demo/action/ok", 418},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
+		if rec.Code != c.want {
+			t.Errorf("%s %s = %d, want %d", c.method, c.path, rec.Code, c.want)
+		}
 	}
 }

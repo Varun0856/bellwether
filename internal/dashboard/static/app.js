@@ -284,7 +284,7 @@
 
   function handle(err, what) {
     if (err && err.status === 401) { saveKey(''); key = ''; showLogin('That key was not accepted. Check that it is a read-only key (bw_read_).'); return; }
-    if (err && err.status === 503) { banner('The database is unavailable, so ' + what + ' may be out of date. Live status still works.'); return; }
+    if (err && err.status === 503) { banner('Spend history and incidents need a database. Start Bellwether with BELLWETHER_DATABASE_URL set (try: make db, then make demo). Live status above works without one.'); return; }
     banner('Cannot reach Bellwether. Retrying.');
   }
 
@@ -307,10 +307,44 @@
   function startPolling() { stopPolling(); tick('status', loadStatus, STATUS_EVERY); tick('history', loadHistory, HISTORY_EVERY); }
   function stopPolling() { clearTimeout(timers.status); clearTimeout(timers.history); }
 
+  // ---------- demo buttons (only exist when running `bellwether demo`) ----------
+  function demoCall(path, method) {
+    var headers = {};
+    if (key) headers[KEY_HEADER] = key;
+    return fetch(path, { method: method, headers: headers, cache: 'no-store' }).then(function (r) {
+      return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ('http ' + r.status)); return j; });
+    });
+  }
+  function setupDemo() {
+    demoCall('/demo/actions', 'GET').then(function (d) {
+      var box = $('try-buttons'); clear(box);
+      (d.actions || []).forEach(function (a) {
+        var wrap = el('div', 'try-item');
+        var b = el('button', 'try-btn', a.label);
+        b.type = 'button';
+        b.addEventListener('click', function () {
+          b.disabled = true; $('try-result').textContent = 'Working…';
+          demoCall('/demo/action/' + encodeURIComponent(a.name), 'POST').then(function (r) {
+            $('try-result').textContent = r.message;
+          }, function (e) {
+            $('try-result').textContent = 'Problem: ' + e.message;
+          }).then(function () {
+            b.disabled = false;
+            loadStatus(); setTimeout(loadStatus, 1500); setTimeout(loadHistory, 2500);
+          });
+        });
+        wrap.appendChild(b); wrap.appendChild(el('p', 'muted small', a.help));
+        box.appendChild(wrap);
+      });
+      $('try').hidden = false;
+    }, function () { $('try').hidden = true; });
+  }
+
   function boot() {
     api('/v1/status').then(function (d) {
       showApp();
       renderNow(d); stamp();
+      setupDemo();
       loadHistory();
       startPolling();
     }, function (e) {

@@ -14,6 +14,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/auth"
 	"github.com/Varun0856/bellwether/internal/demo"
 	"github.com/Varun0856/bellwether/internal/metrics"
+	"github.com/Varun0856/bellwether/internal/selftest"
 )
 
 // localAddr turns a listen address into one a client on this machine can dial:
@@ -107,9 +108,11 @@ func demoMain() {
 	providerURL := "http://" + ln.Addr().String()
 
 	applyDemoEnv(providerURL)
+
 	gateway := "http://" + localAddr(os.Getenv("BELLWETHER_LISTEN"))
 	admin := "http://" + localAddr(os.Getenv("BELLWETHER_ADMIN_LISTEN"))
 	api := "http://" + localAddr(os.Getenv("BELLWETHER_API_LISTEN"))
+	demoControls = demo.NewControls(gateway)
 
 	fmt.Printf(`
 Bellwether demo. A fake provider and three scripted agents, no real keys or money.
@@ -117,7 +120,7 @@ Bellwether demo. A fake provider and three scripted agents, no real keys or mone
   gateway   %s
   metrics   %s/metrics
   api       %s   (needs BELLWETHER_DATABASE_URL)
-	dashboard %s   (open in a browser, paste the key below)
+  dashboard %s   (open in a browser, paste the key below)
 
   demo-support-agent    healthy traffic
   demo-research-agent   gets stuck in a loop after about 15 seconds
@@ -212,3 +215,23 @@ func startKeyReloaders(ctx context.Context, reg *metrics.Registry, reloaders []*
 		return n
 	})
 }
+
+// selftestMain runs the self-test against this same binary and exits non-zero
+// if anything fails. Set BELLWETHER_DATABASE_URL to a test database to also
+// check that incidents are stored and served.
+func selftestMain() {
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if failed := selftest.Run(ctx, selftest.Options{Exe: exe, Out: os.Stdout, DatabaseURL: os.Getenv("BELLWETHER_DATABASE_URL")}); failed > 0 {
+		os.Exit(1)
+	}
+}
+
+// demoControls is set only by `bellwether demo`; it gives the dashboard its
+// "Try it" buttons. It is nil in a normal run, so the routes do not exist.
+var demoControls http.Handler

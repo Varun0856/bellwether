@@ -20,7 +20,7 @@ import (
 	"github.com/Varun0856/bellwether/internal/store"
 )
 
-// KeyHeader carries a read-only API key (bw_read_...). Gateway keys are refused
+// KeyHeader carries a read-only API key (bw_read_...). Gateway keys are refused.
 const KeyHeader = "X-Bellwether-Key"
 
 const (
@@ -50,19 +50,22 @@ type Options struct {
 	// Static, when set, serves the dashboard at everything the API does not
 	// handle. It needs no key: it holds no data.
 	Static http.Handler
-	Auth   *auth.Store // built with auth.NewReadStore.
+	// Demo, when set, is mounted at /demo/ and does its own authentication.
+	// Only `bellwether demo` sets it.
+	Demo http.Handler
+	Auth *auth.Store // built with auth.NewReadStore
 	// AuthDisabled is for local development: no key is needed, and the caller
 	// may pick a project with ?project= (or see all of them).
 	AuthDisabled bool
-	// AllowedOrigin is the one browser origin allowed to call the API
-	// (CORS), such as https://dashboard.example.com. Empty means none.
 	// Limiter answers 429 to addresses that keep sending wrong keys. Nil means
 	// no limit. ClientIPHeader is the header your reverse proxy fills with the
 	// caller's address (see auth.ClientIP).
 	Limiter        *auth.FailureLimiter
 	ClientIPHeader string
-	AllowedOrigin  string
-	Logger         *slog.Logger
+	// AllowedOrigin is the one browser origin allowed to call the API
+	// (CORS), such as https://dashboard.example.com. Empty means none.
+	AllowedOrigin string
+	Logger        *slog.Logger
 }
 
 // Handler serves the API.
@@ -82,6 +85,10 @@ func New(opts Options) *Handler {
 	h.mux.HandleFunc("GET /v1/incidents", h.incidents)
 	h.mux.HandleFunc("GET /v1/usage", h.usage)
 	h.mux.HandleFunc("GET /v1/status", h.status)
+	if opts.Demo != nil {
+		h.mux.Handle("GET /demo/", opts.Demo)
+		h.mux.Handle("POST /demo/", opts.Demo)
+	}
 	if opts.Static != nil {
 		h.mux.Handle("GET /", opts.Static)
 	}

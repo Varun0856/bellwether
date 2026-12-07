@@ -1,11 +1,12 @@
 // Command bellwether runs the Bellwether gateway.
 //
 //	bellwether              run the gateway
-//	bellwether keygen       create an API key and print its hash
+//	bellwether keygen       create a gateway API key and print its hash
+//	bellwether keygen read  create a read-only key for the dashboard API
 //	bellwether test-alert   send a sample alert to the configured Slack webhook
-//	bellwether version      print the version
 //	bellwether demo         run a self-contained demo with a fake provider
 //	bellwether healthcheck  exit 0 if a running gateway is healthy (for Docker)
+//	bellwether version      print the version
 package main
 
 import (
@@ -53,12 +54,15 @@ func main() {
 		case "healthcheck":
 			healthcheck()
 			return
+		case "selftest":
+			selftestMain()
+			return
 		case "version", "--version":
 			fmt.Println("bellwether", version)
 			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, demo, test-alert, healthcheck, version)\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, demo, selftest, test-alert, healthcheck, version)\n", os.Args[1])
 			os.Exit(2)
 		}
 	}
@@ -260,7 +264,6 @@ func run() error {
 		reg.Gauge("bellwether_db_events_failed", writer.Failed)
 		reg.Gauge("bellwether_db_events_dropped", writer.Dropped)
 	}
-
 	bus := events.NewBus(cfg.EventBuffer, sinks...)
 	bus.Start()
 
@@ -320,6 +323,7 @@ func run() error {
 	}
 	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold,
 		"loop_cooldown", cfg.LoopCooldown.String(), "max_concurrent", cfg.MaxConcurrent)
+
 	var slack *notify.Slack
 	if cfg.SlackWebhookURL != "" {
 		slack = notify.NewSlack(cfg.SlackWebhookURL, 100, logger)
@@ -443,6 +447,7 @@ func run() error {
 				Store:          apiStore,
 				Guard:          grd,
 				Static:         dashboard.Handler(),
+				Demo:           demoControls,
 				Auth:           readStore,
 				Limiter:        apiLimiter,
 				ClientIPHeader: cfg.ClientIPHeader,
