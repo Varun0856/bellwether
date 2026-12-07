@@ -59,71 +59,30 @@ func TestKeysRequiredUnlessAuthDisabled(t *testing.T) {
 	}
 }
 
-func TestGuardDefaults(t *testing.T) {
+func TestDatabaseSettings(t *testing.T) {
 	c, err := Load(env(nil))
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || c.DatabaseURL != "" || c.RequireDatabase {
+		t.Fatalf("database must default to off: %v", err)
 	}
-	if c.LoopThreshold != 10 || c.LoopCooldown != 5*time.Minute {
-		t.Fatalf("threshold=%d cooldown=%s", c.LoopThreshold, c.LoopCooldown)
-	}
-	if c.Limits == nil || c.Limits.DailyBudget("anyone") != 0 {
-		t.Fatal("budget must default to unlimited")
-	}
-}
-
-func TestGuardSettings(t *testing.T) {
-	c, err := Load(env(map[string]string{
-		"BELLWETHER_DAILY_BUDGET_USD":    "25",
-		"BELLWETHER_PROJECT_BUDGETS_USD": "varun0856:50",
-		"BELLWETHER_LOOP_THRESHOLD":      "0",
-		"BELLWETHER_LOOP_COOLDOWN":       "30s",
+	c, err = Load(env(map[string]string{
+		"BELLWETHER_DATABASE_URL":     "postgres://u:p@localhost:5432/db?sslmode=disable",
+		"BELLWETHER_REQUIRE_DATABASE": "true",
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Limits.DailyBudget("varun0856") != 50_000_000 || c.Limits.DailyBudget("x") != 25_000_000 {
-		t.Fatal("budgets not applied")
-	}
-	if c.LoopThreshold != 0 || c.LoopCooldown != 30*time.Second {
-		t.Fatalf("threshold=%d cooldown=%s", c.LoopThreshold, c.LoopCooldown)
+	if err != nil || c.DatabaseURL == "" || !c.RequireDatabase {
+		t.Fatalf("valid database settings rejected: %v", err)
 	}
 }
 
-func TestBadGuardSettings(t *testing.T) {
-	for k, v := range map[string]string{
-		"BELLWETHER_DAILY_BUDGET_USD":    "lots",
-		"BELLWETHER_PROJECT_BUDGETS_USD": "nocolon",
-		"BELLWETHER_LOOP_THRESHOLD":      "1",
-		"BELLWETHER_LOOP_COOLDOWN":       "soon",
-	} {
-		if _, err := Load(env(map[string]string{k: v})); err == nil {
-			t.Errorf("%s=%q should be rejected", k, v)
-		}
+func TestBadDatabaseSettings(t *testing.T) {
+	_, err := Load(env(map[string]string{"BELLWETHER_DATABASE_URL": "mysql://u:SECRETPW@h/db"}))
+	if err == nil {
+		t.Fatal("non-postgres URL must be rejected")
 	}
-}
-
-func TestSlackWebhook(t *testing.T) {
-	c, err := Load(env(nil))
-	if err != nil || c.SlackWebhookURL != "" {
-		t.Fatalf("slack must default to off: %v %q", err, c.SlackWebhookURL)
+	if strings.Contains(err.Error(), "SECRETPW") {
+		t.Fatalf("error must not repeat the URL: %v", err)
 	}
-	c, err = Load(env(map[string]string{"BELLWETHER_SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/T0/B0/xyz"}))
-	if err != nil || c.SlackWebhookURL == "" {
-		t.Fatalf("valid webhook rejected: %v", err)
-	}
-}
-
-func TestBadSlackWebhookIsRejectedWithoutEchoingIt(t *testing.T) {
-	for _, bad := range []string{"http://hooks.slack.com/services/SECRET", "not a url SECRET", "https://"} {
-		_, err := Load(env(map[string]string{"BELLWETHER_SLACK_WEBHOOK_URL": bad}))
-		if err == nil {
-			t.Errorf("%q should be rejected", bad)
-			continue
-		}
-		if strings.Contains(err.Error(), "SECRET") {
-			t.Errorf("error message must not repeat the webhook value: %v", err)
-		}
+	if _, err := Load(env(map[string]string{"BELLWETHER_REQUIRE_DATABASE": "true"})); err == nil {
+		t.Fatal("requiring a database without a URL must be rejected")
 	}
 }
 
@@ -253,6 +212,50 @@ func TestAuthSettings(t *testing.T) {
 	} {
 		if _, err := Load(env(map[string]string{k: v})); err == nil {
 			t.Errorf("%s=%q must be rejected", k, v)
+		}
+	}
+}
+
+func TestAlertDestinations(t *testing.T) {
+	c, err := Load(env(map[string]string{
+		"BELLWETHER_AUTH_DISABLED":     "true",
+		"BELLWETHER_TEAMS_WEBHOOK_URL": "https://prod.example.logic.azure.com/workflows/abc",
+		"BELLWETHER_WEBHOOK_URL":       "http://127.0.0.1:5678/webhook/bw",
+		"BELLWETHER_WEBHOOK_SECRET":    "a-long-shared-secret",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TeamsWebhookURL == "" || c.WebhookURL == "" || c.WebhookSecret == "" {
+		t.Fatalf("not loaded: %+v", c)
+	}
+}
+
+func TestBadAlertDestinations(t *testing.T) {
+	base := map[string]string{"BELLWETHER_AUTH_DISABLED": "true"}
+	for name, extra := range map[string]map[string]string{
+		"teams over http":          {"BELLWETHER_TEAMS_WEBHOOK_URL": "http://127.0.0.1/x"},
+		"webhook over public http": {"BELLWETHER_WEBHOOK_URL": "http://hooks.example.com/x"},
+		"webhook not a url":        {"BELLWETHER_WEBHOOK_URL": "not a url"},
+		"secret without url":       {"BELLWETHER_WEBHOOK_SECRET": "a-long-shared-secret"},
+		"short secret":             {"BELLWETHER_WEBHOOK_URL": "https://h.example.com/x", "BELLWETHER_WEBHOOK_SECRET": "short"},
+	} {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		_, err := Load(env(m))
+		if err == nil {
+			t.Errorf("%s: want an error", name)
+			continue
+		}
+		for _, v := range extra {
+			if strings.Contains(err.Error(), v) {
+				t.Errorf("%s: the error repeats a secret value: %v", name, err)
+			}
 		}
 	}
 }

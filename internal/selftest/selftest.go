@@ -12,6 +12,10 @@ package selftest
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,7 +42,9 @@ type Options struct {
 	// Out receives the checklist.
 	Out io.Writer
 	// DatabaseURL, when set, also checks that incidents are stored and served.
-	// The test writes rows for the projects st-main and st-budget, so give it
+	// The test writes rows for projects named st-main-XXXXXX and
+	// st-budget-XXXXXX (a fresh suffix every run, so spend left in the
+	// database by an earlier run never changes the result), so give it
 	// a test database, not one with data you care about.
 	DatabaseURL string
 }
@@ -102,13 +108,16 @@ func safely(f func() error) (err error) {
 type world struct {
 	gw, admin, api string
 
-	keyMain, keyBudget string // gateway keys from the environment
-	keyFileA, keyFileB string // gateway keys that live in the reloadable file
-	readAll            string // read-only key that sees every project
-	keysFile           string
+	keyMain, keyBudget   string // gateway keys from the environment
+	projMain, projBudget string // project names, unique to this run
+	keyFileA, keyFileB   string // gateway keys that live in the reloadable file
+	readAll              string // read-only key that sees every project
+	keysFile             string
 
 	provider *fakeProvider
 	srv      *http.Server
+	hook     *hookReceiver
+	hookSrv  *http.Server
 	cmd      *exec.Cmd
 	exited   chan error
 	logBuf   *syncBuffer
@@ -166,6 +175,46 @@ func (p *fakeProvider) headers(tag string) http.Header {
 	return p.seen[tag]
 }
 
+// hookReceiver stands in for a customer's alert endpoint. It checks the
+// signature of every request, the way a real receiver should.
+type hookReceiver struct {
+	secret string
+	mu     sync.Mutex
+	events []map[string]any
+	bad    int
+}
+
+func (h *hookReceiver) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	mac := hmac.New(sha256.New, []byte(h.secret))
+	mac.Write([]byte(r.Header.Get("X-Bellwether-Timestamp") + "."))
+	mac.Write(b)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r.Header.Get("X-Bellwether-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+		h.bad++
+		rw.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	var ev map[string]any
+	if json.Unmarshal(b, &ev) == nil {
+		h.events = append(h.events, ev)
+	}
+}
+
+// count returns how many verified alerts of this reason arrived, and how many
+// had a bad signature.
+func (h *hookReceiver) count(event, reason string) (n, bad int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, e := range h.events {
+		if e["event"] == event && e["reason"] == reason {
+			n++
+		}
+	}
+	return n, h.bad
+}
+
 func freeAddr() (string, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -197,6 +246,14 @@ func start(ctx context.Context, opt Options) (*world, error) {
 	w.srv = &http.Server{Handler: w.provider, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = w.srv.Serve(pl) }()
 
+	w.hook = &hookReceiver{secret: "selftest-shared-secret"}
+	hl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	w.hookSrv = &http.Server{Handler: w.hook, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = w.hookSrv.Serve(hl) }()
+
 	var addrs [3]string
 	for i := range addrs {
 		if addrs[i], err = freeAddr(); err != nil {
@@ -206,6 +263,12 @@ func start(ctx context.Context, opt Options) (*world, error) {
 	w.gw, w.admin, w.api = "http://"+addrs[0], "http://"+addrs[1], "http://"+addrs[2]
 
 	var hMain, hBudget, hA, hB, hRead string
+	var suffix [3]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return nil, err
+	}
+	w.projMain = "st-main-" + hex.EncodeToString(suffix[:])
+	w.projBudget = "st-budget-" + hex.EncodeToString(suffix[:])
 	w.keyMain, hMain, _ = auth.Generate()
 	w.keyBudget, hBudget, _ = auth.Generate()
 	w.keyFileA, hA, _ = auth.Generate()
@@ -220,7 +283,7 @@ func start(ctx context.Context, opt Options) (*world, error) {
 	provider := "http://" + pl.Addr().String()
 	env := []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + w.dir,
-		"BELLWETHER_KEYS=st-main:" + hMain + ",st-budget:" + hBudget,
+		"BELLWETHER_KEYS=" + w.projMain + ":" + hMain + "," + w.projBudget + ":" + hBudget,
 		"BELLWETHER_KEYS_FILE=" + w.keysFile,
 		"BELLWETHER_READ_KEYS=*:" + hRead,
 		"BELLWETHER_UPSTREAM_OPENAI=" + provider,
@@ -229,12 +292,14 @@ func start(ctx context.Context, opt Options) (*world, error) {
 		"BELLWETHER_LISTEN=" + addrs[0],
 		"BELLWETHER_ADMIN_LISTEN=" + addrs[1],
 		"BELLWETHER_API_LISTEN=" + addrs[2],
-		"BELLWETHER_PROJECT_BUDGETS_USD=st-budget:0.05",
+		"BELLWETHER_PROJECT_BUDGETS_USD=" + w.projBudget + ":0.05",
 		"BELLWETHER_LOOP_THRESHOLD=4",
 		"BELLWETHER_LOOP_COOLDOWN=1m",
 		"BELLWETHER_MAX_CONCURRENT=2",
 		"BELLWETHER_AUTH_FAIL_LIMIT=8",
 		"BELLWETHER_EVENTS_LOG=off",
+		"BELLWETHER_WEBHOOK_URL=http://" + hl.Addr().String() + "/alerts",
+		"BELLWETHER_WEBHOOK_SECRET=" + w.hook.secret,
 		"BELLWETHER_DATABASE_URL=" + opt.DatabaseURL,
 	}
 	w.cmd = exec.Command(opt.Exe)
@@ -283,6 +348,9 @@ func (w *world) stop() {
 	}
 	if w.srv != nil {
 		_ = w.srv.Close()
+	}
+	if w.hookSrv != nil {
+		_ = w.hookSrv.Close()
 	}
 	_ = os.RemoveAll(w.dir)
 }
@@ -497,6 +565,19 @@ func (w *world) checks() []check {
 				return nil
 			})
 		}},
+		{name: "sends one signed webhook alert per incident", run: func(w *world) error {
+			return eventually(8*time.Second, func() error {
+				loops, bad := w.hook.count("incident", "loop_detected")
+				budgets, _ := w.hook.count("incident", "budget_exceeded")
+				if bad > 0 {
+					return fmt.Errorf("%d alert(s) arrived with a bad signature", bad)
+				}
+				if loops != 1 || budgets != 1 {
+					return fmt.Errorf("alerts received: loop=%d budget=%d (want 1 each)", loops, budgets)
+				}
+				return nil
+			})
+		}},
 		{name: "caps calls in flight per project (limit 2 here)", run: func(w *world) error {
 			var wg sync.WaitGroup
 			codes := make([]int, 6)
@@ -600,10 +681,10 @@ func (w *world) checks() []check {
 			}
 			var budget, loop bool
 			for _, p := range s.Projects {
-				if p.Project == "st-budget" && p.BudgetExhausted {
+				if p.Project == w.projBudget && p.BudgetExhausted {
 					budget = true
 				}
-				if p.Project == "st-main" && p.BlockedRuns >= 1 {
+				if p.Project == w.projMain && p.BlockedRuns >= 1 {
 					loop = true
 				}
 			}
@@ -630,7 +711,7 @@ func (w *world) checks() []check {
 				if err := expect(r, err, 200); err != nil {
 					return err
 				}
-				if !strings.Contains(r.body, "st-budget") || !strings.Contains(r.body, "loop_detected") {
+				if !strings.Contains(r.body, w.projBudget) || !strings.Contains(r.body, "loop_detected") {
 					return fmt.Errorf("the incidents are not there yet: %.200s", r.body)
 				}
 				n, _ := w.metric("bellwether_database_up")

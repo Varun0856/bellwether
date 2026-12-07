@@ -3,7 +3,7 @@
 //	bellwether              run the gateway
 //	bellwether keygen       create a gateway API key and print its hash
 //	bellwether keygen read  create a read-only key for the dashboard API
-//	bellwether test-alert   send a sample alert to the configured Slack webhook
+//	bellwether test-alert   send a sample alert to every configured alert channel
 //	bellwether demo         run a self-contained demo with a fake provider
 //	bellwether healthcheck  exit 0 if a running gateway is healthy (for Docker)
 //	bellwether version      print the version
@@ -116,14 +116,15 @@ func testAlert() {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	if cfg.SlackWebhookURL == "" {
-		fmt.Fprintln(os.Stderr, "error: BELLWETHER_SLACK_WEBHOOK_URL is not set")
+	set := alertChannels(cfg, 1, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if len(set) == 0 {
+		fmt.Fprintln(os.Stderr, "error: no alert channel is set (BELLWETHER_SLACK_WEBHOOK_URL, BELLWETHER_TEAMS_WEBHOOK_URL or BELLWETHER_WEBHOOK_URL)")
 		os.Exit(1)
 	}
-
-	s := notify.NewSlack(cfg.SlackWebhookURL, 1, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	s.Start()
-	s.Notify(guard.Incident{
+	for _, h := range set {
+		h.Start()
+	}
+	set.Notify(guard.Incident{
 		Reason:  guard.ReasonBudget,
 		Project: "test",
 		Key:     "test",
@@ -132,13 +133,35 @@ func testAlert() {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	s.Close(ctx)
+	set.Close(ctx)
 
-	if s.Sent() != 1 {
-		fmt.Fprintln(os.Stderr, "error: the alert was not delivered (see the warning above)")
+	failed := false
+	for _, h := range set {
+		if h.Sent() == 1 {
+			fmt.Printf("test alert sent to %s: check it arrived\n", h.Name())
+		} else {
+			fmt.Fprintf(os.Stderr, "error: the alert to %s was not delivered (see the warning above)\n", h.Name())
+			failed = true
+		}
+	}
+	if failed {
 		os.Exit(1)
 	}
-	fmt.Println("test alert sent: check your Slack channel")
+}
+
+// alertChannels builds one notifier for each configured destination.
+func alertChannels(cfg *config.Config, buffer int, logger *slog.Logger) notify.Set {
+	var set notify.Set
+	if cfg.SlackWebhookURL != "" {
+		set = append(set, notify.NewSlack(cfg.SlackWebhookURL, buffer, logger))
+	}
+	if cfg.TeamsWebhookURL != "" {
+		set = append(set, notify.NewTeams(cfg.TeamsWebhookURL, buffer, logger))
+	}
+	if cfg.WebhookURL != "" {
+		set = append(set, notify.NewWebhook(cfg.WebhookURL, cfg.WebhookSecret, buffer, logger))
+	}
+	return set
 }
 
 // warnUnknownBudgets catches typos: a budget for a project name that has no
@@ -324,19 +347,20 @@ func run() error {
 	logger.Info("guard rails active", "loop_threshold", cfg.LoopThreshold,
 		"loop_cooldown", cfg.LoopCooldown.String(), "max_concurrent", cfg.MaxConcurrent)
 
-	var slack *notify.Slack
-	if cfg.SlackWebhookURL != "" {
-		slack = notify.NewSlack(cfg.SlackWebhookURL, 100, logger)
-		slack.Start()
-		reg.Describe("bellwether_slack_alerts_sent", "Slack messages delivered.")
-		reg.Describe("bellwether_slack_alerts_failed", "Slack messages that could not be delivered.")
-		reg.Describe("bellwether_slack_alerts_dropped", "Slack messages dropped because the queue was full.")
-		reg.Gauge("bellwether_slack_alerts_sent", slack.Sent)
-		reg.Gauge("bellwether_slack_alerts_failed", slack.Failed)
-		reg.Gauge("bellwether_slack_alerts_dropped", slack.Dropped)
-		logger.Info("slack alerts enabled")
-	} else {
-		logger.Info("slack alerts disabled (BELLWETHER_SLACK_WEBHOOK_URL not set)")
+	alerts := alertChannels(cfg, 100, logger)
+	for _, h := range alerts {
+		h.Start()
+		n := "bellwether_" + h.Name() + "_alerts_"
+		reg.Describe(n+"sent", h.Name()+" messages delivered.")
+		reg.Describe(n+"failed", h.Name()+" messages that could not be delivered.")
+		reg.Describe(n+"dropped", h.Name()+" messages dropped because the queue was full.")
+		reg.Gauge(n+"sent", h.Sent)
+		reg.Gauge(n+"failed", h.Failed)
+		reg.Gauge(n+"dropped", h.Dropped)
+		logger.Info("alerts enabled", "channel", h.Name())
+	}
+	if len(alerts) == 0 {
+		logger.Info("alerts disabled (set BELLWETHER_SLACK_WEBHOOK_URL, BELLWETHER_TEAMS_WEBHOOK_URL or BELLWETHER_WEBHOOK_URL)")
 	}
 
 	// Explain: save every incident and, when an Anthropic key is set, write a
@@ -350,8 +374,8 @@ func run() error {
 			author = postmortem.NewClaude(cfg.AnthropicAPIKey, cfg.PostmortemModel)
 		}
 		var post func(guard.Incident, string) bool
-		if slack != nil {
-			post = slack.NotifyPostmortem
+		if len(alerts) > 0 {
+			post = alerts.NotifyPostmortem
 		}
 		explainer = explain.New(st, author, post, explain.Options{}, logger)
 		explainer.Start()
@@ -374,10 +398,10 @@ func run() error {
 
 	// The instant alert goes out first; the postmortem follows when it is ready.
 	var onIncident func(guard.Incident)
-	if slack != nil || explainer != nil {
+	if len(alerts) > 0 || explainer != nil {
 		onIncident = func(inc guard.Incident) {
-			if slack != nil {
-				slack.Notify(inc)
+			if len(alerts) > 0 {
+				alerts.Notify(inc)
 			}
 			if explainer != nil {
 				explainer.Submit(inc)
@@ -492,7 +516,7 @@ func run() error {
 
 	// Shut down in the order data flows, so nothing is lost on the way:
 	// stop calls -> event queue -> database writer -> explain worker (reads the
-	// saved events) -> Slack (carries its last messages) -> database.
+	// saved events) -> alert channels (carry their last messages) -> database.
 	logger.Info("shutting down: finishing in-flight calls")
 	stopBackground()
 	close(shuttingDown)
@@ -509,9 +533,7 @@ func run() error {
 	if explainer != nil {
 		explainer.Close(ctx)
 	}
-	if slack != nil {
-		slack.Close(ctx)
-	}
+	alerts.Close(ctx)
 	if st != nil {
 		_ = st.Close()
 	}

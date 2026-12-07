@@ -18,8 +18,9 @@ import (
 )
 
 // modelName is deliberately strict: the name goes straight into an API request.
-var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 var headerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`)
+
+var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // Config is the full gateway configuration.
 type Config struct {
@@ -43,6 +44,12 @@ type Config struct {
 	// SlackWebhookURL is a secret: anyone holding it can post to the channel.
 	// Empty disables Slack alerts.
 	SlackWebhookURL string
+	// TeamsWebhookURL is a Microsoft Teams "Workflows" webhook. Also a secret.
+	TeamsWebhookURL string
+	// WebhookURL receives every incident as signed JSON, for tools such as
+	// Zapier, n8n or an on-call system. WebhookSecret signs the requests.
+	WebhookURL    string
+	WebhookSecret string
 
 	// DatabaseURL is a secret (it contains the password). Empty disables
 	// persistence: the gateway still works, but history and budgets are lost
@@ -51,11 +58,13 @@ type Config struct {
 	// RequireDatabase makes the gateway refuse to start when the database is
 	// unreachable, instead of starting without persistence.
 	RequireDatabase bool
+
 	// AnthropicAPIKey is a secret: the operator's own key, used only to write
 	// postmortems. Empty disables them (incidents are still saved).
 	AnthropicAPIKey string
 	// PostmortemModel is the model that writes postmortems.
 	PostmortemModel string
+
 	// KeysFile and ReadKeysFile are optional files of name:hash lines that are
 	// re-read when they change, so keys can be added or revoked without a
 	// restart. They add to BELLWETHER_KEYS and BELLWETHER_READ_KEYS.
@@ -68,17 +77,18 @@ type Config struct {
 	// AuthFailLimit is how many wrong keys one address may send per minute
 	// before it is answered 429. Zero turns the limit off (default 30).
 	AuthFailLimit int
-	// APIListen is where the read-only API listens, such as 127.0.0.1:9091.
-	// Empty turns the API off.
 	// EventsRetention is how long call records are kept (default 90 days, the
 	// longest range the API serves). Zero keeps them forever.
 	EventsRetention time.Duration
 	// IncidentsRetention is how long incidents and postmortems are kept
 	// (default 365 days). Zero keeps them forever.
 	IncidentsRetention time.Duration
-	APIListen          string
+	// APIListen is where the read-only API listens, such as 127.0.0.1:9091.
+	// Empty turns the API off.
+	APIListen string
 	// APIAllowedOrigin is the one browser origin allowed to call the API.
 	APIAllowedOrigin string
+
 	// MaxConcurrent is how many calls one project may have in flight at once.
 	// Zero means no cap.
 	MaxConcurrent int
@@ -103,47 +113,6 @@ func Load(getenv func(string) string) (*Config, error) {
 	var err error
 	if c.AuthDisabled, err = boolean(getenv, "BELLWETHER_AUTH_DISABLED"); err != nil {
 		return nil, err
-	}
-	c.KeysFile = strings.TrimSpace(getenv("BELLWETHER_KEYS_FILE"))
-	c.ReadKeysFile = strings.TrimSpace(getenv("BELLWETHER_READ_KEYS_FILE"))
-	if v := strings.TrimSpace(getenv("BELLWETHER_CLIENT_IP_HEADER")); v != "" {
-		if !headerName.MatchString(v) {
-			return nil, errors.New("BELLWETHER_CLIENT_IP_HEADER must be a header name such as X-Forwarded-For")
-		}
-		c.ClientIPHeader = v
-	}
-	c.AuthFailLimit = 30
-	if v := strings.TrimSpace(getenv("BELLWETHER_AUTH_FAIL_LIMIT")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 || n > 1_000_000 {
-			return nil, errors.New("BELLWETHER_AUTH_FAIL_LIMIT must be a whole number from 0 (off) to 1000000")
-		}
-		c.AuthFailLimit = n
-	}
-	if c.EventsRetention, err = retentionDays(getenv, "BELLWETHER_EVENTS_RETENTION_DAYS", 90); err != nil {
-		return nil, err
-	}
-	if c.IncidentsRetention, err = retentionDays(getenv, "BELLWETHER_INCIDENTS_RETENTION_DAYS", 365); err != nil {
-		return nil, err
-	}
-	c.APIListen = strings.TrimSpace(getenv("BELLWETHER_API_LISTEN"))
-	if c.APIListen != "" {
-		if _, _, err := net.SplitHostPort(c.APIListen); err != nil {
-			return nil, errors.New("BELLWETHER_API_LISTEN must look like host:port, for example 127.0.0.1:9091")
-		}
-		// With auth off the API would show every project's data to anyone who
-		// can reach it, so it may only listen on this machine.
-		if c.AuthDisabled && !isLoopback(c.APIListen) {
-			return nil, errors.New("BELLWETHER_API_LISTEN must be a loopback address (127.0.0.1) while BELLWETHER_AUTH_DISABLED is set")
-		}
-	}
-	if v := strings.TrimSpace(getenv("BELLWETHER_API_ALLOWED_ORIGIN")); v != "" {
-		u, err := url.Parse(v)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
-			u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			return nil, errors.New("BELLWETHER_API_ALLOWED_ORIGIN must be an origin such as https://dashboard.example.com, with no path")
-		}
-		c.APIAllowedOrigin = v
 	}
 	insecure, err := boolean(getenv, "BELLWETHER_ALLOW_INSECURE_UPSTREAM")
 	if err != nil {
@@ -204,6 +173,28 @@ func Load(getenv func(string) string) (*Config, error) {
 		c.SlackWebhookURL = v
 	}
 
+	if v := strings.TrimSpace(getenv("BELLWETHER_TEAMS_WEBHOOK_URL")); v != "" {
+		if err := webhookURL("BELLWETHER_TEAMS_WEBHOOK_URL", v, false); err != nil {
+			return nil, err
+		}
+		c.TeamsWebhookURL = v
+	}
+	if v := strings.TrimSpace(getenv("BELLWETHER_WEBHOOK_URL")); v != "" {
+		if err := webhookURL("BELLWETHER_WEBHOOK_URL", v, true); err != nil {
+			return nil, err
+		}
+		c.WebhookURL = v
+	}
+	if v := strings.TrimSpace(getenv("BELLWETHER_WEBHOOK_SECRET")); v != "" {
+		if c.WebhookURL == "" {
+			return nil, errors.New("BELLWETHER_WEBHOOK_SECRET is set but BELLWETHER_WEBHOOK_URL is empty")
+		}
+		if len(v) < 16 || strings.ContainsAny(v, " \t\r\n") {
+			return nil, errors.New("BELLWETHER_WEBHOOK_SECRET must be at least 16 characters with no spaces")
+		}
+		c.WebhookSecret = v
+	}
+
 	if v := strings.TrimSpace(getenv("BELLWETHER_DATABASE_URL")); v != "" {
 		// Not echoed in the error: it contains the password.
 		if !strings.HasPrefix(v, "postgres://") && !strings.HasPrefix(v, "postgresql://") {
@@ -230,6 +221,49 @@ func Load(getenv func(string) string) (*Config, error) {
 			return nil, errors.New("BELLWETHER_POSTMORTEM_MODEL must be a model name such as claude-sonnet-5-5")
 		}
 		c.PostmortemModel = v
+	}
+
+	c.KeysFile = strings.TrimSpace(getenv("BELLWETHER_KEYS_FILE"))
+	c.ReadKeysFile = strings.TrimSpace(getenv("BELLWETHER_READ_KEYS_FILE"))
+	if v := strings.TrimSpace(getenv("BELLWETHER_CLIENT_IP_HEADER")); v != "" {
+		if !headerName.MatchString(v) {
+			return nil, errors.New("BELLWETHER_CLIENT_IP_HEADER must be a header name such as X-Forwarded-For")
+		}
+		c.ClientIPHeader = v
+	}
+	c.AuthFailLimit = 30
+	if v := strings.TrimSpace(getenv("BELLWETHER_AUTH_FAIL_LIMIT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 1_000_000 {
+			return nil, errors.New("BELLWETHER_AUTH_FAIL_LIMIT must be a whole number from 0 (off) to 1000000")
+		}
+		c.AuthFailLimit = n
+	}
+	if c.EventsRetention, err = retentionDays(getenv, "BELLWETHER_EVENTS_RETENTION_DAYS", 90); err != nil {
+		return nil, err
+	}
+	if c.IncidentsRetention, err = retentionDays(getenv, "BELLWETHER_INCIDENTS_RETENTION_DAYS", 365); err != nil {
+		return nil, err
+	}
+
+	c.APIListen = strings.TrimSpace(getenv("BELLWETHER_API_LISTEN"))
+	if c.APIListen != "" {
+		if _, _, err := net.SplitHostPort(c.APIListen); err != nil {
+			return nil, errors.New("BELLWETHER_API_LISTEN must look like host:port, for example 127.0.0.1:9091")
+		}
+		// With auth off the API would show every project's data to anyone who
+		// can reach it, so it may only listen on this machine.
+		if c.AuthDisabled && !isLoopback(c.APIListen) {
+			return nil, errors.New("BELLWETHER_API_LISTEN must be a loopback address (127.0.0.1) while BELLWETHER_AUTH_DISABLED is set")
+		}
+	}
+	if v := strings.TrimSpace(getenv("BELLWETHER_API_ALLOWED_ORIGIN")); v != "" {
+		u, err := url.Parse(v)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
+			u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return nil, errors.New("BELLWETHER_API_ALLOWED_ORIGIN must be an origin such as https://dashboard.example.com, with no path")
+		}
+		c.APIAllowedOrigin = v
 	}
 
 	if v := getenv("BELLWETHER_MAX_CONCURRENT"); v != "" {
@@ -325,4 +359,25 @@ func retentionDays(getenv func(string) string, key string, def int) (time.Durati
 		days = n
 	}
 	return time.Duration(days) * 24 * time.Hour, nil
+}
+
+// webhookURL checks an alert destination. It must be https, because it carries
+// incident details and, for Teams, works like a password. A plain-http address
+// is allowed only when loopbackHTTP is set and it points at this machine, so
+// a local receiver can be tried out. The error never repeats the value.
+func webhookURL(name, v string, loopbackHTTP bool) error {
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || strings.ContainsAny(v, " \t\r\n") {
+		return errors.New(name + " must be a valid https URL")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if loopbackHTTP && u.Scheme == "http" {
+		switch u.Hostname() {
+		case "localhost", "127.0.0.1", "::1":
+			return nil
+		}
+	}
+	return errors.New(name + " must be a valid https URL")
 }
