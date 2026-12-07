@@ -60,10 +60,11 @@ type Guard struct {
 	now       func() time.Time
 	limits    *Limits
 	ledger    *Ledger
-	detector  *Detector
+	detector  *Detector // streak of identical usage
+	requests  *Detector // streak of identical request bodies
 	threshold int
 	cooldown  time.Duration
-	slots     *slots
+	slots     *slots // nil when there is no concurrency cap
 
 	mu      sync.Mutex // protects tripped
 	tripped map[string]time.Time
@@ -91,6 +92,7 @@ func newGuard(o Options, now func() time.Time) *Guard {
 		limits:    o.Limits,
 		ledger:    newLedger(now),
 		detector:  newDetector(now, 10*time.Minute, 10_000),
+		requests:  newDetector(now, 10*time.Minute, 10_000),
 		threshold: o.LoopThreshold,
 		cooldown:  o.Cooldown,
 		tripped:   map[string]time.Time{},
@@ -142,14 +144,27 @@ func (g *Guard) Record(project, key string, costMicros int64, fp Fingerprint) []
 	}
 
 	if g.threshold > 0 {
-		if n := g.detector.Observe(key, fp); n >= g.threshold {
+		// Two streaks: the same usage numbers, and the very same request. A
+		// model's reply length varies, so a stuck agent repeating one prompt
+		// would never repeat its usage; the request streak catches that.
+		usageN := g.detector.Observe(key, Fingerprint{Model: fp.Model, Input: fp.Input, Output: fp.Output})
+		requestN := 0
+		if fp.Request != 0 {
+			requestN = g.requests.Observe(key, Fingerprint{Model: fp.Model, Request: fp.Request})
+		}
+		if usageN >= g.threshold || requestN >= g.threshold {
+			what, n := "identical calls", usageN
+			if requestN > usageN {
+				what, n = "identical requests", requestN
+			}
 			g.trip(key, now)
 			g.detector.Reset(key)
+			g.requests.Reset(key)
 			out = append(out, Incident{
 				Reason:  ReasonLoop,
 				Project: project,
 				Key:     key,
-				Detail:  fmt.Sprintf("%d identical calls in a row (%s); blocked for %s", n, fp.Model, g.cooldown),
+				Detail:  fmt.Sprintf("%d %s in a row (%s); blocked for %s", n, what, fp.Model, g.cooldown),
 				Time:    now,
 			})
 		}

@@ -13,9 +13,13 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -25,6 +29,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,6 +99,7 @@ type call struct {
 	ttfb     time.Duration
 	stream   bool
 	prov     usage.Provider
+	body     *hashBody // hash of the request body as it streams to the provider
 }
 
 // New builds a gateway.
@@ -265,6 +271,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if g.opts.MaxBodyBytes > 0 && r.Body != nil {
 		r.Body = http.MaxBytesReader(w, r.Body, g.opts.MaxBodyBytes)
 	}
+	if r.Body != nil && r.Body != http.NoBody {
+		// Hash the body while it streams through (no copy, nothing stored), so
+		// the loop breaker can spot an agent asking the very same thing.
+		c.body = newHashBody(r.Body)
+		r.Body = c.body
+	}
 
 	w.Header().Set("X-Bellwether-Call-Id", c.id)
 	proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
@@ -320,7 +332,7 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 	// Update the guard before emitting the event, so anything that waits for
 	// the event can rely on the guard already knowing about this call.
 	if viaUpstream && g.opts.Guard != nil {
-		fp := guard.Fingerprint{Model: obs.usage.Model, Input: obs.usage.Input, Output: obs.usage.Output}
+		fp := guard.Fingerprint{Model: obs.usage.Model, Input: obs.usage.Input, Output: obs.usage.Output, Request: c.body.sum()}
 		for _, inc := range g.opts.Guard.Record(c.project, c.key, cost, fp) {
 			g.raise(inc)
 		}
@@ -351,7 +363,6 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 		Truncated:   obs.truncated,
 		BytesServed: obs.bytes,
 	}
-
 	m := g.opts.Metrics
 	m.Add("bellwether_requests_total", 1, "provider", c.provider, "status_class", statusClass(c.status))
 	if obs.usage.Known {
@@ -369,6 +380,9 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 	case c.status >= 200 && c.status < 300:
 		m.Add("bellwether_cost_unknown_total", 1, "provider", c.provider)
 	}
+
+	// Last, on purpose: once the event is visible to a consumer, every metric
+	// for this call has already been counted.
 	if g.opts.Bus != nil {
 		g.opts.Bus.Emit(ev)
 	}
@@ -444,4 +458,46 @@ func retrySeconds(d time.Duration) int {
 		return 1
 	}
 	return secs
+}
+
+// hashBody hashes a request body as the proxy reads it. It never buffers or
+// keeps the content. The sum is only trusted once the whole body was read.
+type hashBody struct {
+	mu  sync.Mutex
+	rc  io.ReadCloser
+	h   hash.Hash
+	eof bool
+}
+
+func newHashBody(rc io.ReadCloser) *hashBody { return &hashBody{rc: rc, h: sha256.New()} }
+
+func (b *hashBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	b.mu.Lock()
+	b.h.Write(p[:n])
+	if err == io.EOF {
+		b.eof = true
+	}
+	b.mu.Unlock()
+	return n, err
+}
+
+func (b *hashBody) Close() error { return b.rc.Close() }
+
+// sum returns a non-zero hash of the whole body, or zero when it is unknown
+// (no body, or the provider answered before the body was fully sent).
+func (b *hashBody) sum() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.eof {
+		return 0
+	}
+	v := binary.BigEndian.Uint64(b.h.Sum(nil)[:8])
+	if v == 0 {
+		v = 1
+	}
+	return v
 }

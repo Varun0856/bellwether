@@ -7,10 +7,16 @@ import (
 
 // Fingerprint summarises a finished call without any content. Two calls with
 // the same fingerprint are "the same step" for loop-detection purposes.
+//
+// Request is a hash of the request body (zero when unknown). It is not part of
+// the usage comparison: the guard tracks "same usage" and "same request" as
+// two separate streaks, because a real model's output length varies from run
+// to run even when an agent is asking the very same question.
 type Fingerprint struct {
-	Model  string
-	Input  int64
-	Output int64
+	Model   string
+	Input   int64
+	Output  int64
+	Request uint64
 }
 
 type entry struct {

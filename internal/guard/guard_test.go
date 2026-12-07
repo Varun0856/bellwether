@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -111,5 +112,41 @@ func TestLoopDisabledWhenThresholdZero(t *testing.T) {
 func TestRunKey(t *testing.T) {
 	if RunKey("p", "") != "p" || RunKey("p", "r1") != "p/r1" {
 		t.Fatal("unexpected run keys")
+	}
+}
+
+// A real model's reply length varies, so an agent stuck on one prompt never
+// repeats its usage numbers. The same request over and over must still trip.
+func TestLoopTripsOnIdenticalRequestsEvenWhenUsageVaries(t *testing.T) {
+	g, _ := newTest(t, "", 4)
+	var inc []Incident
+	for i := 0; i < 4; i++ {
+		inc = g.Record("p", "p/run1", 0, Fingerprint{Model: "m", Input: 20, Output: int64(5 + i), Request: 99})
+	}
+	if len(inc) != 1 || inc[0].Reason != ReasonLoop || !strings.Contains(inc[0].Detail, "identical requests") {
+		t.Fatalf("want one loop incident about identical requests, got %+v", inc)
+	}
+	if d := g.Check("p", "p/run1"); d.Allowed {
+		t.Fatal("the run must be blocked")
+	}
+}
+
+func TestDifferentRequestsWithVaryingUsageDoNotTrip(t *testing.T) {
+	g, _ := newTest(t, "", 3)
+	for i := 0; i < 50; i++ {
+		fp := Fingerprint{Model: "m", Input: 20, Output: int64(i), Request: uint64(1000 + i)}
+		if inc := g.Record("p", "p/run1", 0, fp); len(inc) != 0 {
+			t.Fatalf("call %d: unexpected incident %+v", i, inc)
+		}
+	}
+}
+
+func TestUnknownRequestHashNeverTrips(t *testing.T) {
+	g, _ := newTest(t, "", 3)
+	for i := 0; i < 20; i++ {
+		fp := Fingerprint{Model: "m", Input: 20, Output: int64(i)} // Request 0 = unknown
+		if inc := g.Record("p", "p/run1", 0, fp); len(inc) != 0 {
+			t.Fatalf("unknown request hash must not count as a repeat: %+v", inc)
+		}
 	}
 }
