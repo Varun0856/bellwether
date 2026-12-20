@@ -293,6 +293,8 @@ func (g *Gateway) block(w http.ResponseWriter, c *call, d guard.Decision) {
 
 	var msg string
 	switch d.Reason {
+	case guard.ReasonStateUnavailable:
+		msg = "Bellwether is still loading today's spend from its database. Retry in a few seconds."
 	case guard.ReasonBudget:
 		msg = "The daily budget for this project is used up. Calls resume at 00:00 UTC."
 	case guard.ReasonConcurrency:
@@ -334,6 +336,14 @@ func (g *Gateway) record(c *call, obs observation, viaUpstream bool) {
 	if viaUpstream && g.opts.Guard != nil {
 		fp := guard.Fingerprint{Model: obs.usage.Model, Input: obs.usage.Input, Output: obs.usage.Output, Request: c.body.sum()}
 		for _, inc := range g.opts.Guard.Record(c.project, c.key, cost, fp) {
+			g.raise(inc)
+		}
+	}
+
+	// A model with no price is estimated high; say so once, loudly, so the
+	// operator adds its price instead of wondering why budgets trip early.
+	if viaUpstream && haveUsage && !costKnown && g.opts.Guard != nil {
+		if inc, first := g.opts.Guard.NoteUnpriced(c.project, obs.usage.Model); first {
 			g.raise(inc)
 		}
 	}

@@ -56,7 +56,9 @@
   }
   var REASONS = {
     budget_exceeded: { label: 'Budget reached', cls: '' },
-    loop_detected: { label: 'Loop detected', cls: 'loop' }
+    loop_detected: { label: 'Loop detected', cls: 'loop' },
+    budget_warning: { label: 'Budget warning', cls: '' },
+    unpriced_model: { label: 'Model not priced', cls: '' }
   };
 
   // ---------- screens ----------
@@ -83,7 +85,22 @@
   }
 
   // ---------- right now ----------
+  var DEGRADED = {
+    no_database: 'No database is set: history is off and today\'s spend is lost on restart.',
+    database_down: 'The database is not answering: history may be out of date and incidents are not being saved.',
+    spend_not_restored: 'Today\'s spend has not been loaded yet, so budgets may be under-counted.'
+  };
+  function renderNotices(data) {
+    var box = $('notices'); clear(box);
+    function add(text) { box.appendChild(el('p', 'banner', text)); }
+    if (data.mode === 'observe') add('Observe mode: Bellwether alerts but does not block any call.');
+    (data.degraded_reasons || []).forEach(function (r) { add('Degraded: ' + (DEGRADED[r] || r)); });
+    var um = data.unpriced_models || [];
+    if (um.length) add('No price for: ' + um.join(', ') + '. Their cost is estimated high, so budgets may trip early. Set BELLWETHER_PRICES_FILE.');
+  }
+
   function renderNow(data) {
+    renderNotices(data);
     var box = $('now');
     clear(box);
     var list = data.projects || [];

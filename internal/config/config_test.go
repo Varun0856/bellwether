@@ -259,3 +259,36 @@ func TestBadAlertDestinations(t *testing.T) {
 		}
 	}
 }
+
+func TestModeAndBudgetSettings(t *testing.T) {
+	base := map[string]string{"BELLWETHER_AUTH_DISABLED": "true"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return env(m)
+	}
+	c, err := Load(with())
+	if err != nil || c.Observe || c.BudgetFailClosed || len(c.BudgetWarnPercents) != 1 || c.BudgetWarnPercents[0] != 80 {
+		t.Fatalf("defaults wrong: %v %+v", err, c)
+	}
+	c, err = Load(with("BELLWETHER_MODE", "observe", "BELLWETHER_BUDGET_FAIL_MODE", "closed", "BELLWETHER_BUDGET_WARN_PERCENTS", "90, 50,80,50"))
+	if err != nil || !c.Observe || !c.BudgetFailClosed || len(c.BudgetWarnPercents) != 3 || c.BudgetWarnPercents[0] != 50 || c.BudgetWarnPercents[2] != 90 {
+		t.Fatalf("not parsed: %v %+v", err, c)
+	}
+	if c, err = Load(with("BELLWETHER_BUDGET_WARN_PERCENTS", "off")); err != nil || len(c.BudgetWarnPercents) != 0 {
+		t.Fatalf("off must mean none: %v %+v", err, c)
+	}
+	for _, bad := range [][]string{
+		{"BELLWETHER_MODE", "dry"}, {"BELLWETHER_BUDGET_FAIL_MODE", "maybe"},
+		{"BELLWETHER_BUDGET_WARN_PERCENTS", "100"}, {"BELLWETHER_BUDGET_WARN_PERCENTS", "0"}, {"BELLWETHER_BUDGET_WARN_PERCENTS", "a,b"},
+	} {
+		if _, err := Load(with(bad...)); err == nil {
+			t.Errorf("%v: want an error", bad)
+		}
+	}
+}

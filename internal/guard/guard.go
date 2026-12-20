@@ -14,6 +14,13 @@ const (
 	ReasonLoop   Reason = "loop_detected"
 	// ReasonConcurrency is a refusal only: it never raises an incident.
 	ReasonConcurrency Reason = "concurrency_limit"
+	// ReasonStateUnavailable is a refusal only: with BELLWETHER_BUDGET_FAIL_MODE=closed,
+	// budgeted projects are refused until today's spend has been loaded.
+	ReasonStateUnavailable Reason = "budget_state_unavailable"
+	// ReasonBudgetWarning and ReasonUnpriced are heads-ups, not blocks: they
+	// raise an incident (and an alert) but never refuse a call.
+	ReasonBudgetWarning Reason = "budget_warning"
+	ReasonUnpriced      Reason = "unpriced_model"
 )
 
 // Decision is the answer to "may this call go ahead?".
@@ -44,6 +51,20 @@ type Options struct {
 	// MaxConcurrent is how many calls one project may have in flight at once.
 	// Zero means no cap.
 	MaxConcurrent int
+	// Observe turns the guard into a smoke alarm: every incident is still
+	// detected and alerted, but no call is ever refused. Use it to tune
+	// thresholds on real traffic before switching blocking on.
+	Observe bool
+	// WarnPercents are budget levels (1 to 99) that raise a heads-up alert
+	// before the budget is reached, such as 50, 80, 90.
+	WarnPercents []int
+	// FailClosed refuses calls for budgeted projects until today's spend has
+	// been loaded from the database (SpendKnown reports true). The default,
+	// fail-open, lets them through, so a database outage after a restart cannot
+	// stop your agents but budgets are under-counted until it recovers.
+	FailClosed bool
+	// SpendKnown reports whether today's spend has been loaded. Nil means yes.
+	SpendKnown func() bool
 }
 
 // RunKey identifies what the detector and breaker track: one run when the
@@ -65,6 +86,13 @@ type Guard struct {
 	threshold int
 	cooldown  time.Duration
 	slots     *slots // nil when there is no concurrency cap
+	observe   bool
+	warn      []int
+	failClose bool
+	known     func() bool
+
+	umu      sync.Mutex // protects unpriced
+	unpriced map[string]struct{}
 
 	mu      sync.Mutex // protects tripped
 	tripped map[string]time.Time
@@ -87,6 +115,11 @@ func newGuard(o Options, now func() time.Time) *Guard {
 		sl = newSlots(o.MaxConcurrent)
 	}
 	return &Guard{
+		observe:   o.Observe,
+		warn:      o.WarnPercents,
+		failClose: o.FailClosed,
+		known:     o.SpendKnown,
+		unpriced:  map[string]struct{}{},
 		slots:     sl,
 		now:       now,
 		limits:    o.Limits,
@@ -103,7 +136,13 @@ func newGuard(o Options, now func() time.Time) *Guard {
 func (g *Guard) Check(project, key string) Decision {
 	now := g.now()
 
-	if limit := g.limits.DailyBudget(project); limit > 0 && g.ledger.Spent(project) >= limit {
+	limit := g.limits.DailyBudget(project)
+
+	// Observe mode never refuses a call; the checks below only run to block.
+	if limit > 0 && g.failClose && g.known != nil && !g.known() && !g.observe {
+		return Decision{Reason: ReasonStateUnavailable, RetryAfter: 5 * time.Second}
+	}
+	if limit > 0 && g.ledger.Spent(project) >= limit && !g.observe {
 		midnight := startOfDay(now).Add(24 * time.Hour)
 		return Decision{Reason: ReasonBudget, RetryAfter: midnight.Sub(now)}
 	}
@@ -115,7 +154,7 @@ func (g *Guard) Check(project, key string) Decision {
 		isTripped = false
 	}
 	g.mu.Unlock()
-	if isTripped {
+	if isTripped && !g.observe {
 		return Decision{Reason: ReasonLoop, RetryAfter: until.Sub(now)}
 	}
 
@@ -132,14 +171,29 @@ func (g *Guard) Record(project, key string, costMicros int64, fp Fingerprint) []
 		after := g.ledger.Add(project, costMicros)
 		before := after - costMicros
 		// Report only the call that crosses the line, so the alert fires once.
-		if limit := g.limits.DailyBudget(project); limit > 0 && before < limit && after >= limit {
+		limit := g.limits.DailyBudget(project)
+		if limit > 0 && before < limit && after >= limit {
 			out = append(out, Incident{
 				Reason:  ReasonBudget,
 				Project: project,
 				Key:     key,
-				Detail:  fmt.Sprintf("spent $%.2f of the $%.2f daily budget", usd(after), usd(limit)),
+				Detail:  fmt.Sprintf("spent $%.2f of the $%.2f daily budget", usd(after), usd(limit)) + g.note(),
 				Time:    now,
 			})
+		} else if limit > 0 {
+			// Heads-ups on the way up: each level fires once, on the call that crosses it.
+			for _, pct := range g.warn {
+				level := limit / 100 * int64(pct)
+				if before < level && after >= level && after < limit {
+					out = append(out, Incident{
+						Reason:  ReasonBudgetWarning,
+						Project: project,
+						Key:     project,
+						Detail:  fmt.Sprintf("spent $%.2f of the $%.2f daily budget (%d%% reached)", usd(after), usd(limit), pct),
+						Time:    now,
+					})
+				}
+			}
 		}
 	}
 
@@ -152,7 +206,7 @@ func (g *Guard) Record(project, key string, costMicros int64, fp Fingerprint) []
 		if fp.Request != 0 {
 			requestN = g.requests.Observe(key, Fingerprint{Model: fp.Model, Request: fp.Request})
 		}
-		if usageN >= g.threshold || requestN >= g.threshold {
+		if (usageN >= g.threshold || requestN >= g.threshold) && !g.tripActive(key, now) {
 			what, n := "identical calls", usageN
 			if requestN > usageN {
 				what, n = "identical requests", requestN
@@ -164,12 +218,29 @@ func (g *Guard) Record(project, key string, costMicros int64, fp Fingerprint) []
 				Reason:  ReasonLoop,
 				Project: project,
 				Key:     key,
-				Detail:  fmt.Sprintf("%d %s in a row (%s); blocked for %s", n, what, fp.Model, g.cooldown),
+				Detail:  fmt.Sprintf("%d %s in a row (%s); blocked for %s", n, what, fp.Model, g.cooldown) + g.note(),
 				Time:    now,
 			})
 		}
 	}
 	return out
+}
+
+// note is appended to incident details in observe mode, so nobody reads
+// "blocked" and assumes the agent was actually stopped.
+func (g *Guard) note() string {
+	if g.observe {
+		return " (observe mode: nothing was blocked)"
+	}
+	return ""
+}
+
+// tripActive reports whether a key is inside a loop cooldown right now.
+func (g *Guard) tripActive(key string, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	until, ok := g.tripped[key]
+	return ok && now.Before(until)
 }
 
 // trip opens the breaker for a key. If the table is full of live trips it

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -92,6 +93,15 @@ type Config struct {
 	// MaxConcurrent is how many calls one project may have in flight at once.
 	// Zero means no cap.
 	MaxConcurrent int
+
+	// Observe detects and alerts but never blocks a call (BELLWETHER_MODE=observe).
+	Observe bool
+	// BudgetWarnPercents are budget levels that send a heads-up alert
+	// (default 80). BELLWETHER_BUDGET_WARN_PERCENTS=off turns them off.
+	BudgetWarnPercents []int
+	// BudgetFailClosed refuses calls for budgeted projects until today's spend
+	// has been loaded from the database (BELLWETHER_BUDGET_FAIL_MODE=closed).
+	BudgetFailClosed bool
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -274,6 +284,24 @@ func Load(getenv func(string) string) (*Config, error) {
 		c.MaxConcurrent = n
 	}
 
+	switch m := strings.ToLower(strings.TrimSpace(getenv("BELLWETHER_MODE"))); m {
+	case "", "enforce":
+	case "observe":
+		c.Observe = true
+	default:
+		return nil, errors.New("BELLWETHER_MODE must be enforce or observe")
+	}
+	if c.BudgetWarnPercents, err = warnPercents(getenv("BELLWETHER_BUDGET_WARN_PERCENTS")); err != nil {
+		return nil, err
+	}
+	switch m := strings.ToLower(strings.TrimSpace(getenv("BELLWETHER_BUDGET_FAIL_MODE"))); m {
+	case "", "open":
+	case "closed":
+		c.BudgetFailClosed = true
+	default:
+		return nil, errors.New("BELLWETHER_BUDGET_FAIL_MODE must be open or closed")
+	}
+
 	defaults := map[string]string{
 		"openai":    "https://api.openai.com",
 		"anthropic": "https://api.anthropic.com",
@@ -380,4 +408,30 @@ func webhookURL(name, v string, loopbackHTTP bool) error {
 		}
 	}
 	return errors.New(name + " must be a valid https URL")
+}
+
+// warnPercents parses a list such as "50,80,90". Empty means the default (80),
+// and "off" means none. Each level must be a whole number from 1 to 99.
+func warnPercents(raw string) ([]int, error) {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	switch raw {
+	case "":
+		return []int{80}, nil
+	case "off", "none":
+		return nil, nil
+	}
+	seen := map[int]bool{}
+	var out []int
+	for _, part := range strings.Split(raw, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n < 1 || n > 99 {
+			return nil, errors.New("BELLWETHER_BUDGET_WARN_PERCENTS must be whole numbers from 1 to 99 such as 50,80,90, or off")
+		}
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	sort.Ints(out)
+	return out, nil
 }

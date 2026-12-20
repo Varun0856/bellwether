@@ -172,6 +172,10 @@ func (w *Worker) process(j job) {
 	}
 	w.processed.Add(1)
 
+	// Heads-ups are saved and alerted, but there is nothing to explain.
+	if inc.Reason == guard.ReasonBudgetWarning || inc.Reason == guard.ReasonUnpriced {
+		return
+	}
 	if w.author == nil {
 		return
 	}

@@ -66,3 +66,40 @@ func TestDifferentPromptsAreNeverBlocked(t *testing.T) {
 		}
 	}
 }
+
+func TestUnpricedModelRaisesOneIncidentNotOnePerCall(t *testing.T) {
+	var raised []guard.Incident
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"brand-new-model","usage":{"prompt_tokens":10,"completion_tokens":10}}`)
+	}))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	gw := New(Options{
+		Upstreams:    map[string]*url.URL{"openai": u},
+		AuthDisabled: true,
+		Prices:       pricing.Default(),
+		Guard:        guard.New(guard.Options{}),
+		OnIncident:   func(i guard.Incident) { raised = append(raised, i) },
+	})
+	for i := 0; i < 5; i++ {
+		post(gw, fmt.Sprintf(`{"model":"brand-new-model","n":%d}`, i))
+	}
+	if len(raised) != 1 || raised[0].Reason != guard.ReasonUnpriced || !strings.Contains(raised[0].Detail, "brand-new-model") {
+		t.Fatalf("want exactly one unpriced incident, got %+v", raised)
+	}
+}
+
+func TestFailClosedAnswersWithAHelpfulMessage(t *testing.T) {
+	l, _ := guard.ParseLimits("5", "")
+	grd := guard.New(guard.Options{Limits: l, FailClosed: true, SpendKnown: func() bool { return false }})
+	gw := New(Options{AuthDisabled: true, Prices: pricing.Default(), Guard: grd,
+		Upstreams: map[string]*url.URL{"openai": {Scheme: "http", Host: "127.0.0.1:1"}}})
+	r := httptest.NewRequest(http.MethodPost, "/openai/v1/chat/completions", strings.NewReader(`{}`))
+	w := httptest.NewRecorder()
+	gw.ServeHTTP(w, r)
+	if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "bellwether_budget_state_unavailable") || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}

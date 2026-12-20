@@ -50,6 +50,9 @@ type Options struct {
 	// Static, when set, serves the dashboard at everything the API does not
 	// handle. It needs no key: it holds no data.
 	Static http.Handler
+	// Degraded, when set, lists why Bellwether's own guard rails are weaker
+	// than configured right now (empty when everything is normal).
+	Degraded func() []string
 	// Demo, when set, is mounted at /demo/ and does its own authentication.
 	// Only `bellwether demo` sets it.
 	Demo http.Handler
@@ -252,7 +255,21 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	writeJSON(w, map[string]any{"time": h.now().UTC(), "projects": out})
+	resp := map[string]any{"time": h.now().UTC(), "projects": out}
+	if m, ok := h.opts.Guard.(interface {
+		Mode() string
+		UnpricedModels() []string
+	}); ok {
+		resp["mode"] = m.Mode()
+		resp["unpriced_models"] = m.UnpricedModels()
+	}
+	reasons := []string{}
+	if h.opts.Degraded != nil {
+		reasons = h.opts.Degraded()
+	}
+	resp["degraded"] = len(reasons) > 0
+	resp["degraded_reasons"] = reasons
+	writeJSON(w, resp)
 }
 
 // haveStore answers 503 when the gateway runs without a database, so history

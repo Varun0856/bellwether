@@ -55,42 +55,50 @@ type check struct {
 	run   func(*world) error
 }
 
-// Run runs every check and returns how many failed.
+// Run runs every check and returns how many failed. It starts the gateway
+// twice: once in normal (enforce) mode, and once in observe mode.
 func Run(ctx context.Context, opt Options) int {
 	out := opt.Out
 	if out == nil {
 		out = os.Stdout
 	}
-	w, err := start(ctx, opt)
-	if err != nil {
-		fmt.Fprintf(out, "Could not start the test environment: %v\n", err)
-		return 1
-	}
-	defer w.stop()
+	fmt.Fprintf(out, "Bellwether selftest: real binary %s, fake provider, no money spent\n", opt.Exe)
 
-	fmt.Fprintf(out, "Bellwether selftest: real binary %s, fake provider, no money spent\n\n", opt.Exe)
 	passed, failed, skipped := 0, 0, 0
-	for _, c := range w.checks() {
-		if c.needs != "" && opt.DatabaseURL == "" {
-			fmt.Fprintf(out, "  - %-62s skipped (%s)\n", c.name, c.needs)
-			skipped++
-			continue
-		}
-		t0 := time.Now()
-		err := safely(func() error { return c.run(w) })
-		el := time.Since(t0).Round(10 * time.Millisecond)
+	suite := func(title string, extraEnv []string, checks func(*world) []check) {
+		fmt.Fprintf(out, "\n%s\n", title)
+		w, err := start(ctx, opt, extraEnv)
 		if err != nil {
-			fmt.Fprintf(out, "  ✗ %-62s %s\n      %v\n", c.name, el, err)
+			fmt.Fprintf(out, "  ✗ could not start the gateway: %v\n", err)
 			failed++
-			continue
+			return
 		}
-		fmt.Fprintf(out, "  ✓ %-62s %s\n", c.name, el)
-		passed++
+		defer w.stop()
+		for _, c := range checks(w) {
+			if c.needs != "" && opt.DatabaseURL == "" {
+				fmt.Fprintf(out, "  - %-62s skipped (%s)\n", c.name, c.needs)
+				skipped++
+				continue
+			}
+			t0 := time.Now()
+			err := safely(func() error { return c.run(w) })
+			el := time.Since(t0).Round(10 * time.Millisecond)
+			if err != nil {
+				fmt.Fprintf(out, "  ✗ %-62s %s\n      %v\n", c.name, el, err)
+				failed++
+				continue
+			}
+			fmt.Fprintf(out, "  ✓ %-62s %s\n", c.name, el)
+			passed++
+		}
+		if failed > 0 {
+			fmt.Fprintf(out, "\nLast lines from the gateway log:\n%s\n", w.logTail(15))
+		}
 	}
+	suite("Enforce mode (the default)", nil, (*world).checks)
+	suite("Observe mode (alerts, never blocks)", []string{"BELLWETHER_MODE=observe"}, (*world).observeChecks)
+
 	fmt.Fprintf(out, "\n%d passed, %d failed, %d skipped\n", passed, failed, skipped)
-	if failed > 0 {
-		fmt.Fprintf(out, "\nLast lines from the gateway log:\n%s\n", w.logTail(15))
-	}
 	return failed
 }
 
@@ -117,6 +125,7 @@ type world struct {
 	provider *fakeProvider
 	srv      *http.Server
 	hook     *hookReceiver
+	dbURL    string
 	hookSrv  *http.Server
 	cmd      *exec.Cmd
 	exited   chan error
@@ -224,7 +233,7 @@ func freeAddr() (string, error) {
 	return l.Addr().String(), nil
 }
 
-func start(ctx context.Context, opt Options) (*world, error) {
+func start(ctx context.Context, opt Options, extraEnv []string) (*world, error) {
 	if opt.Exe == "" {
 		return nil, errors.New("no binary to test")
 	}
@@ -246,6 +255,7 @@ func start(ctx context.Context, opt Options) (*world, error) {
 	w.srv = &http.Server{Handler: w.provider, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = w.srv.Serve(pl) }()
 
+	w.dbURL = opt.DatabaseURL
 	w.hook = &hookReceiver{secret: "selftest-shared-secret"}
 	hl, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -302,6 +312,7 @@ func start(ctx context.Context, opt Options) (*world, error) {
 		"BELLWETHER_WEBHOOK_SECRET=" + w.hook.secret,
 		"BELLWETHER_DATABASE_URL=" + opt.DatabaseURL,
 	}
+	env = append(env, extraEnv...) // a later value for the same name wins
 	w.cmd = exec.Command(opt.Exe)
 	w.cmd.Env = env
 	w.cmd.Stdout, w.cmd.Stderr = w.logBuf, w.logBuf
@@ -578,6 +589,25 @@ func (w *world) checks() []check {
 				return nil
 			})
 		}},
+		{name: "status reports mode and degraded state (no database here, so degraded)", run: func(w *world) error {
+			r, err := w.get(w.api+"/v1/status", map[string]string{"X-Bellwether-Key": w.readAll})
+			if err := expectN(200)(r, err); err != nil {
+				return err
+			}
+			var s struct {
+				Mode     string   `json:"mode"`
+				Degraded bool     `json:"degraded"`
+				Reasons  []string `json:"degraded_reasons"`
+			}
+			if err := json.Unmarshal([]byte(r.body), &s); err != nil {
+				return err
+			}
+			wantDegraded := w.dbURL == ""
+			if s.Mode != "enforce" && s.Mode != "observe" || s.Degraded != wantDegraded {
+				return fmt.Errorf("mode=%q degraded=%v reasons=%v, want degraded=%v", s.Mode, s.Degraded, s.Reasons, wantDegraded)
+			}
+			return nil
+		}},
 		{name: "caps calls in flight per project (limit 2 here)", run: func(w *world) error {
 			var wg sync.WaitGroup
 			codes := make([]int, 6)
@@ -772,6 +802,63 @@ func (w *world) checks() []check {
 				}
 			case <-time.After(15 * time.Second):
 				return errors.New("the process did not exit within 15s of SIGTERM")
+			}
+			return nil
+		}},
+	}
+}
+
+// observeChecks run against a gateway started with BELLWETHER_MODE=observe.
+func (w *world) observeChecks() []check {
+	return []check{
+		{name: "never blocks a looping run, even far past the threshold", run: func(w *world) error {
+			for i := 1; i <= 10; i++ { // the threshold here is 4
+				if err := expectN(200)(w.call(w.keyMain, "run-observe", "gpt-4o-mini", false, "the very same question", nil)); err != nil {
+					return fmt.Errorf("call %d: %w", i, err)
+				}
+			}
+			return nil
+		}},
+		{name: "still sends exactly one alert, and says nothing was blocked", run: func(w *world) error {
+			return eventually(8*time.Second, func() error {
+				w.hook.mu.Lock()
+				defer w.hook.mu.Unlock()
+				n := 0
+				for _, e := range w.hook.events {
+					if e["event"] == "incident" && e["reason"] == "loop_detected" {
+						n++
+						if m, _ := e["detail"].(string); !strings.Contains(m, "observe mode") {
+							return fmt.Errorf("the alert does not say it was observe-only: %q", m)
+						}
+					}
+				}
+				if n != 1 {
+					return fmt.Errorf("loop alerts = %d, want 1", n)
+				}
+				return nil
+			})
+		}},
+		{name: "never blocks an over-budget project, but raises the budget alert", run: func(w *world) error {
+			for i := 1; i <= 25; i++ {
+				if err := expectN(200)(w.call(w.keyBudget, "", "claude-opus-4", false, fmt.Sprintf("expensive %d", i), nil)); err != nil {
+					return fmt.Errorf("call %d: %w", i, err)
+				}
+			}
+			return eventually(8*time.Second, func() error {
+				n, _ := w.hook.count("incident", "budget_exceeded")
+				if n != 1 {
+					return fmt.Errorf("budget alerts = %d, want 1", n)
+				}
+				return nil
+			})
+		}},
+		{name: "status says it is in observe mode", run: func(w *world) error {
+			r, err := w.get(w.api+"/v1/status", map[string]string{"X-Bellwether-Key": w.readAll})
+			if err := expectN(200)(r, err); err != nil {
+				return err
+			}
+			if !strings.Contains(r.body, `"mode":"observe"`) {
+				return fmt.Errorf("status: %s", r.body)
 			}
 			return nil
 		}},

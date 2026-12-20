@@ -83,6 +83,9 @@ func (w *Watcher) Up() bool { return state(w.state.Load()) == up }
 // Outages counts how many times the database went from working to failing.
 func (w *Watcher) Outages() int64 { return w.outages.Load() }
 
+// Restored reports whether today's spend has been loaded from the database.
+func (w *Watcher) Restored() bool { return w.restored.Load() }
+
 // Ready reports whether migrations ran and today's spend was restored.
 func (w *Watcher) Ready() bool { return w.migrated.Load() && w.restored.Load() }
 

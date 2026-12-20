@@ -232,6 +232,10 @@ func title(r guard.Reason) string {
 		return "Daily budget reached"
 	case guard.ReasonLoop:
 		return "Run paused: possible loop"
+	case guard.ReasonBudgetWarning:
+		return "Budget warning"
+	case guard.ReasonUnpriced:
+		return "Model not in the price table"
 	}
 	return "Incident"
 }
@@ -243,6 +247,10 @@ func action(r guard.Reason) string {
 		return "Calls from this project are blocked until 00:00 UTC. If this was expected, raise its limit in BELLWETHER_PROJECT_BUDGETS_USD."
 	case guard.ReasonLoop:
 		return "Calls on this run are blocked until the cooldown ends. Check what the agent is repeating."
+	case guard.ReasonBudgetWarning:
+		return "Calls are still allowed. Calls will be blocked when the budget is reached."
+	case guard.ReasonUnpriced:
+		return "Calls are not affected."
 	}
 	return ""
 }

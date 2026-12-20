@@ -371,3 +371,33 @@ func TestDemoControlsCanBeMountedBesideTheDashboard(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusReportsModeDegradedAndUnpricedModels(t *testing.T) {
+	g := guard.New(guard.Options{Observe: true})
+	g.NoteUnpriced("p", "mystery-model")
+	h := New(Options{AuthDisabled: true, Guard: g, Degraded: func() []string { return []string{"database_down"} }})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+	var got struct {
+		Mode     string   `json:"mode"`
+		Degraded bool     `json:"degraded"`
+		Reasons  []string `json:"degraded_reasons"`
+		Unpriced []string `json:"unpriced_models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode != "observe" || !got.Degraded || len(got.Reasons) != 1 || got.Reasons[0] != "database_down" ||
+		len(got.Unpriced) != 1 || got.Unpriced[0] != "mystery-model" {
+		t.Fatalf("%s", rec.Body)
+	}
+}
+
+func TestStatusIsNotDegradedByDefault(t *testing.T) {
+	h := New(Options{AuthDisabled: true})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+	if !strings.Contains(rec.Body.String(), `"degraded":false`) || !strings.Contains(rec.Body.String(), `"degraded_reasons":[]`) {
+		t.Fatalf("%s", rec.Body)
+	}
+}

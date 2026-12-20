@@ -61,6 +61,9 @@ func (g *Guard) Begin(project string) (end func(), d Decision) {
 		return func() {}, Decision{Allowed: true}
 	}
 	if !g.slots.acquire(project) {
+		if g.observe {
+			return func() {}, Decision{Allowed: true} // alarm only: let it through, untracked
+		}
 		return func() {}, Decision{Reason: ReasonConcurrency, RetryAfter: retryConcurrent}
 	}
 	var done atomic.Bool

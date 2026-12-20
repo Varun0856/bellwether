@@ -5,7 +5,8 @@
 #   docker compose --profile app up --build -d  the real gateway, configured from .env
 #
 # Every port is published to 127.0.0.1 only. Put a reverse proxy with TLS in
-# front of 8080 (see docs/deploy.md); never publish 9090 or 9091 to the internet.
+# front of 8080 (see "Deploying" in the README); never publish 9090 or 9091 to
+# the internet.
 x-bellwether: &bellwether
   build:
     context: .
@@ -21,27 +22,38 @@ x-bellwether: &bellwether
   ports:
     - "127.0.0.1:8080:8080"   # gateway
     - "127.0.0.1:9090:9090"   # health and metrics
-    - "127.0.0.1:9091:9091"   # read-only API
+    - "127.0.0.1:9091:9091"   # dashboard and read-only API
   environment: &env
     BELLWETHER_LISTEN: 0.0.0.0:8080
     BELLWETHER_API_LISTEN: 0.0.0.0:9091
     # Inside the compose network the database is reachable as "postgres".
     # Use a URL-safe POSTGRES_PASSWORD (letters and digits).
     BELLWETHER_DATABASE_URL: postgres://bellwether:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/bellwether?sslmode=disable
+    # Everything below comes from .env. An empty value means "use the default".
     BELLWETHER_KEYS: ${BELLWETHER_KEYS:-}
     BELLWETHER_READ_KEYS: ${BELLWETHER_READ_KEYS:-}
+    BELLWETHER_MODE: ${BELLWETHER_MODE:-}
     BELLWETHER_DAILY_BUDGET_USD: ${BELLWETHER_DAILY_BUDGET_USD:-}
     BELLWETHER_PROJECT_BUDGETS_USD: ${BELLWETHER_PROJECT_BUDGETS_USD:-}
+    BELLWETHER_BUDGET_WARN_PERCENTS: ${BELLWETHER_BUDGET_WARN_PERCENTS:-}
+    BELLWETHER_BUDGET_FAIL_MODE: ${BELLWETHER_BUDGET_FAIL_MODE:-}
     BELLWETHER_LOOP_THRESHOLD: ${BELLWETHER_LOOP_THRESHOLD:-}
     BELLWETHER_LOOP_COOLDOWN: ${BELLWETHER_LOOP_COOLDOWN:-}
     BELLWETHER_MAX_CONCURRENT: ${BELLWETHER_MAX_CONCURRENT:-}
     BELLWETHER_SLACK_WEBHOOK_URL: ${BELLWETHER_SLACK_WEBHOOK_URL:-}
-    BELLWETHER_ANTHROPIC_API_KEY: ${BELLWETHER_ANTHROPIC_API_KEY:-}
-    BELLWETHER_POSTMORTEM_MODEL: ${BELLWETHER_POSTMORTEM_MODEL:-}
-    BELLWETHER_API_ALLOWED_ORIGIN: ${BELLWETHER_API_ALLOWED_ORIGIN:-}
     BELLWETHER_TEAMS_WEBHOOK_URL: ${BELLWETHER_TEAMS_WEBHOOK_URL:-}
     BELLWETHER_WEBHOOK_URL: ${BELLWETHER_WEBHOOK_URL:-}
     BELLWETHER_WEBHOOK_SECRET: ${BELLWETHER_WEBHOOK_SECRET:-}
+    BELLWETHER_ANTHROPIC_API_KEY: ${BELLWETHER_ANTHROPIC_API_KEY:-}
+    BELLWETHER_POSTMORTEM_MODEL: ${BELLWETHER_POSTMORTEM_MODEL:-}
+    BELLWETHER_API_ALLOWED_ORIGIN: ${BELLWETHER_API_ALLOWED_ORIGIN:-}
+    BELLWETHER_CLIENT_IP_HEADER: ${BELLWETHER_CLIENT_IP_HEADER:-}
+    BELLWETHER_AUTH_FAIL_LIMIT: ${BELLWETHER_AUTH_FAIL_LIMIT:-}
+    BELLWETHER_EVENTS_RETENTION_DAYS: ${BELLWETHER_EVENTS_RETENTION_DAYS:-}
+    BELLWETHER_INCIDENTS_RETENTION_DAYS: ${BELLWETHER_INCIDENTS_RETENTION_DAYS:-}
+    BELLWETHER_UPSTREAM_OPENAI: ${BELLWETHER_UPSTREAM_OPENAI:-}
+    BELLWETHER_UPSTREAM_ANTHROPIC: ${BELLWETHER_UPSTREAM_ANTHROPIC:-}
+    BELLWETHER_ALLOW_INSECURE_UPSTREAM: ${BELLWETHER_ALLOW_INSECURE_UPSTREAM:-}
 
 services:
   postgres:
@@ -51,7 +63,7 @@ services:
       POSTGRES_USER: bellwether
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       POSTGRES_DB: bellwether
-      # reachable from this machine only
+    # No ports are published: only the gateway, inside this network, can reach it.
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

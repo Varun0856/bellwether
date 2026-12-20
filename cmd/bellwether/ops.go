@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,8 +13,10 @@ import (
 	"time"
 
 	"github.com/Varun0856/bellwether/internal/auth"
+	"github.com/Varun0856/bellwether/internal/config"
 	"github.com/Varun0856/bellwether/internal/demo"
 	"github.com/Varun0856/bellwether/internal/metrics"
+	"github.com/Varun0856/bellwether/internal/pricing"
 	"github.com/Varun0856/bellwether/internal/selftest"
 )
 
@@ -83,6 +86,9 @@ func applyDemoEnv(providerURL string) {
 		"BELLWETHER_KEYS_FILE":               "",
 		"BELLWETHER_READ_KEYS_FILE":          "",
 		"BELLWETHER_AUTH_FAIL_LIMIT":         "",
+		"BELLWETHER_MODE":                    "",
+		"BELLWETHER_BUDGET_FAIL_MODE":        "",
+		"BELLWETHER_BUDGET_WARN_PERCENTS":    "",
 		"BELLWETHER_CLIENT_IP_HEADER":        "",
 	} {
 		os.Setenv(k, v)
@@ -214,6 +220,103 @@ func startKeyReloaders(ctx context.Context, reg *metrics.Registry, reloaders []*
 		}
 		return n
 	})
+}
+
+// checkMain validates the configuration without starting anything, and says
+// in plain words what will be on and what is risky. It exits 1 on an error.
+func checkMain() {
+	bad := func(err error) {
+		fmt.Println("  ✗", err)
+		fmt.Println("\nNot ready: fix the line above and run `bellwether check` again.")
+		os.Exit(1)
+	}
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		bad(err)
+	}
+	keys, err := auth.ParseKeys(os.Getenv("BELLWETHER_KEYS"))
+	if err != nil {
+		bad(fmt.Errorf("BELLWETHER_KEYS: %w", err))
+	}
+	n := len(keys)
+	if cfg.KeysFile != "" {
+		st := auth.NewStore(keys)
+		rl := &auth.Reloader{Store: st, Static: keys, Path: cfg.KeysFile}
+		if err := rl.Load(); err != nil {
+			bad(fmt.Errorf("BELLWETHER_KEYS_FILE: %w", err))
+		}
+		n = st.Len()
+	}
+	if err := cfg.SetKeys(keys); err != nil && n == 0 {
+		bad(err)
+	}
+	if cfg.APIListen != "" && !cfg.AuthDisabled {
+		rk, err := auth.ParseKeys(os.Getenv("BELLWETHER_READ_KEYS"))
+		if err != nil {
+			bad(fmt.Errorf("BELLWETHER_READ_KEYS: %w", err))
+		}
+		if len(rk) == 0 && cfg.ReadKeysFile == "" {
+			bad(errors.New("BELLWETHER_API_LISTEN is set but there are no read keys: run `bellwether keygen read --all`"))
+		}
+	}
+	if cfg.PricesFile != "" {
+		if err := pricing.Default().LoadOverrides(cfg.PricesFile); err != nil {
+			bad(fmt.Errorf("BELLWETHER_PRICES_FILE: %w", err))
+		}
+	}
+
+	ok := func(f string, a ...any) { fmt.Printf("  ✓ "+f+"\n", a...) }
+	warn := func(f string, a ...any) { fmt.Printf("  ! "+f+"\n", a...) }
+
+	fmt.Println("Configuration is valid. What will happen:")
+	ok("gateway on %s, %d project key(s)", cfg.Listen, n)
+	if cfg.Observe {
+		warn("OBSERVE mode: incidents are alerted but nothing is blocked")
+	} else {
+		ok("enforce mode: budgets, loops and caps will block calls")
+	}
+	if cfg.Limits != nil && (len(cfg.Limits.Projects()) > 0 || os.Getenv("BELLWETHER_DAILY_BUDGET_USD") != "") {
+		ok("daily budgets set; warnings at %v%%", cfg.BudgetWarnPercents)
+	} else {
+		warn("no budgets set: nothing limits spend (BELLWETHER_DAILY_BUDGET_USD or BELLWETHER_PROJECT_BUDGETS_USD)")
+	}
+	if cfg.LoopThreshold > 0 {
+		ok("loop breaker: %d identical calls, %s cooldown", cfg.LoopThreshold, cfg.LoopCooldown)
+	} else {
+		warn("loop breaker is off (BELLWETHER_LOOP_THRESHOLD=0)")
+	}
+	if cfg.DatabaseURL == "" {
+		warn("no database: history, incidents and postmortems are off, and today's spend is lost on restart")
+	} else if cfg.BudgetFailClosed {
+		ok("database set; budgets fail CLOSED until today's spend is loaded")
+	} else {
+		ok("database set; budgets fail OPEN while it loads (spend is under-counted until it answers)")
+	}
+	if n := len(alertChannels(cfg, 1, nil)); n == 0 {
+		warn("no alert channel: nobody is told about incidents (Slack, Teams or webhook)")
+	} else {
+		ok("%d alert channel(s)", n)
+	}
+	switch {
+	case cfg.AnthropicAPIKey == "":
+		warn("postmortems are off (BELLWETHER_ANTHROPIC_API_KEY not set)")
+	case cfg.DatabaseURL == "":
+		warn("postmortems need a database and will be ignored")
+	default:
+		ok("postmortems on (%s)", cfg.PostmortemModel)
+	}
+	if cfg.APIListen == "" {
+		warn("dashboard and API are off (BELLWETHER_API_LISTEN)")
+	} else {
+		ok("dashboard and API on %s", cfg.APIListen)
+	}
+	if cfg.AuthDisabled {
+		warn("authentication is DISABLED: development only")
+	}
+	if cfg.MaxConcurrent == 0 {
+		warn("no concurrency cap per project (BELLWETHER_MAX_CONCURRENT)")
+	}
+	fmt.Println("\nReminder: agents should send X-Bellwether-Run-Id; without it a loop pauses the whole project.")
 }
 
 // selftestMain runs the self-test against this same binary and exits non-zero

@@ -4,6 +4,7 @@
 //	bellwether keygen       create a gateway API key and print its hash
 //	bellwether keygen read  create a read-only key for the dashboard API
 //	bellwether test-alert   send a sample alert to every configured alert channel
+//	bellwether check        validate the settings and say what will be on
 //	bellwether demo         run a self-contained demo with a fake provider
 //	bellwether healthcheck  exit 0 if a running gateway is healthy (for Docker)
 //	bellwether version      print the version
@@ -57,12 +58,15 @@ func main() {
 		case "selftest":
 			selftestMain()
 			return
+		case "check":
+			checkMain()
+			return
 		case "version", "--version":
 			fmt.Println("bellwether", version)
 			return
 		case "serve":
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, demo, selftest, test-alert, healthcheck, version)\n", os.Args[1])
+			fmt.Fprintf(os.Stderr, "unknown command %q (try: keygen, check, demo, selftest, test-alert, healthcheck, version)\n", os.Args[1])
 			os.Exit(2)
 		}
 	}
@@ -290,12 +294,26 @@ func run() error {
 	bus := events.NewBus(cfg.EventBuffer, sinks...)
 	bus.Start()
 
+	// watcher keeps the database healthy; it is created below, once the store
+	// exists, and read here through closures that only run after startup.
+	var watcher *dbwatch.Watcher
 	grd := guard.New(guard.Options{
 		Limits:        cfg.Limits,
 		LoopThreshold: cfg.LoopThreshold,
 		Cooldown:      cfg.LoopCooldown,
 		MaxConcurrent: cfg.MaxConcurrent,
+		Observe:       cfg.Observe,
+		WarnPercents:  cfg.BudgetWarnPercents,
+		FailClosed:    cfg.BudgetFailClosed,
+		// With no database there is nothing to load, so spend is always "known".
+		SpendKnown: func() bool { return watcher == nil || watcher.Restored() },
 	})
+	if cfg.Observe {
+		logger.Warn("observe mode: incidents are detected and alerted but NO call is blocked (BELLWETHER_MODE=observe)")
+	}
+	if cfg.BudgetFailClosed && st == nil {
+		logger.Warn("BELLWETHER_BUDGET_FAIL_MODE=closed has no effect without a database")
+	}
 
 	// Background jobs share one context that ends when shutdown begins.
 	bg, stopBackground := context.WithCancel(context.Background())
@@ -309,7 +327,7 @@ func run() error {
 		// Keeps the database link healthy without ever blocking traffic. The
 		// first check runs now, so a healthy database restores today's spend
 		// before any call is accepted; if it is down, the watcher retries.
-		watcher := dbwatch.New(st, grd, dbwatch.Options{Started: time.Now(), Logger: logger})
+		watcher = dbwatch.New(st, grd, dbwatch.Options{Started: time.Now(), Logger: logger})
 		first, cancelFirst := context.WithTimeout(context.Background(), 15*time.Second)
 		_ = watcher.Step(first) // failure is logged by the watcher
 		cancelFirst()
@@ -468,11 +486,24 @@ func run() error {
 		apiSrv = &http.Server{
 			Addr: cfg.APIListen,
 			Handler: api.New(api.Options{
-				Store:          apiStore,
-				Guard:          grd,
-				Static:         dashboard.Handler(),
-				Demo:           demoControls,
-				Auth:           readStore,
+				Store:  apiStore,
+				Guard:  grd,
+				Static: dashboard.Handler(),
+				Demo:   demoControls,
+				Auth:   readStore,
+				Degraded: func() []string {
+					var r []string
+					switch {
+					case cfg.DatabaseURL == "":
+						r = append(r, "no_database")
+					case watcher != nil && !watcher.Up():
+						r = append(r, "database_down")
+					}
+					if watcher != nil && !watcher.Restored() {
+						r = append(r, "spend_not_restored")
+					}
+					return r
+				},
 				Limiter:        apiLimiter,
 				ClientIPHeader: cfg.ClientIPHeader,
 				AuthDisabled:   cfg.AuthDisabled,
