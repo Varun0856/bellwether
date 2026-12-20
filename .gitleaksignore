@@ -1,0 +1,5 @@
+
+# Test fixtures in internal/api/api_test.go: made-up keys used only by unit tests.
+# They are not real credentials (reviewed 2026-12-20).
+7f40e15e6de140249ca8045e385fe2bba2910e5a5a9085cde8a008dbf9d88989:internal/api/api_test.go:generic-api-key:38
+4749e54e31e960c534690a2338cf46478081470876742f52d0d29bef11ce59e8:internal/api/api_test.go:generic-api-key:36
