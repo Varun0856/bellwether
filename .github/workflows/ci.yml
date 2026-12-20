@@ -38,7 +38,7 @@ jobs:
       BELLWETHER_TEST_DATABASE_URL: postgres://bellwether:ci-only@localhost:5432/bellwether?sslmode=disable
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod   # single source of truth for the Go version
           cache: true
@@ -65,7 +65,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod   # single source of truth for the Go version
           cache: true
