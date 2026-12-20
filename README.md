@@ -352,6 +352,10 @@ go run ./cmd/loadtest -url http://127.0.0.1:5555/openai/v1/chat/completions -c 5
 go run ./cmd/loadtest -url http://127.0.0.1:8080/openai/v1/chat/completions -key bw_live_... -c 50 -d 20s
 ```
 
+## Contributing and security
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability privately, see [SECURITY.md](SECURITY.md).
+
 ## License
 
 Apache-2.0.
