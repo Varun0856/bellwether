@@ -20,16 +20,20 @@ You change one thing in your agent: the base URL. No SDK, no code rewrite.
 
 ## What it does
 
-|                     |                                                                                                                                      |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| **Daily budgets**   | Cap spend per project. At the cap, calls get `429` with `Retry-After` until 00:00 UTC.                                               |
-| **Loop breaker**    | An agent that repeats the same request (or gets the same usage) N times in a row is paused for a cooldown. Other runs are untouched. |
-| **Concurrency cap** | Limit calls in flight per project, so one stuck workflow cannot flood the provider.                                                  |
-| **Alerts**          | One message per incident to Slack, Microsoft Teams, and/or a signed JSON webhook.                                                    |
-| **Postmortems**     | Claude writes a short explanation of each incident from call metadata only. Prompts and replies are never stored.                    |
-| **Dashboard**       | Live status per project, spend chart, incident list with postmortems.                                                                |
-| **Streaming**       | Streamed replies pass through unbuffered; first bytes arrive as fast as the provider sends them.                                     |
-| **Fail-open**       | If Bellwether's own parts (database, alerts) have a problem, your agents' calls keep flowing.                                        |
+|                           |                                                                                                                                                                  |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Daily budgets**         | Cap spend per project. At the cap, calls get `429` with `Retry-After` until 00:00 UTC.                                                                           |
+| **Loop breaker**          | An agent that repeats the same request (or gets the same usage) N times in a row is paused for a cooldown. Other runs are untouched.                             |
+| **Concurrency cap**       | Limit calls in flight per project, so one stuck workflow cannot flood the provider.                                                                              |
+| **Alerts**                | One message per incident to Slack, Microsoft Teams, and/or a signed JSON webhook.                                                                                |
+| **Postmortems**           | Claude writes a short explanation of each incident from call metadata only. Prompts and replies are never stored.                                                |
+| **Dashboard**             | Live status per project, spend chart, incident list with postmortems.                                                                                            |
+| **Streaming**             | Streamed replies pass through unbuffered; first bytes arrive as fast as the provider sends them.                                                                 |
+| **Observe mode**          | Run with `BELLWETHER_MODE=observe` first: everything is detected and alerted, nothing is ever blocked. Tune thresholds on real traffic, then switch blocking on. |
+| **Budget warnings**       | Heads-up alerts before the cap, at levels you choose (default 80%).                                                                                              |
+| **Degraded mode**         | `/v1/status` and the dashboard say when guard rails are weaker than configured (no database, database down, today's spend not loaded).                           |
+| **Fail-open or closed**   | Your choice for budgets during a database outage after a restart. Default is open: calls keep flowing.                                                           |
+| **Unpriced-model alerts** | The first call with a model that has no price sends one alert, so you add its price instead of finding out from a surprise bill.                                 |
 
 ## Quick start: try the demo (2 minutes, no keys, no money)
 
@@ -87,6 +91,16 @@ Check your alert channel before you need it:
 bin/bellwether test-alert
 ```
 
+Before you deploy, check your settings without starting anything:
+
+```bash
+bin/bellwether check
+```
+
+It says what will be on, and flags the risky things: no budgets, no database, no alert channel, observe mode.
+
+**Recommended rollout:** start with `BELLWETHER_MODE=observe` for a few days. Watch the alerts and the dashboard, adjust `BELLWETHER_LOOP_THRESHOLD` and the budgets, then remove the setting to start blocking.
+
 ### 4. Point your agent at it
 
 Add the `X-Bellwether-Key` header and change the base URL. Your own provider key goes through unchanged.
@@ -132,13 +146,14 @@ A blocked call returns **HTTP 429** with a `Retry-After` header (seconds) and a 
 }
 ```
 
-| `error.type`                   | Meaning                                                   |
-| ------------------------------ | --------------------------------------------------------- |
-| `bellwether_budget_exceeded`   | Project hit its daily budget.                             |
-| `bellwether_loop_detected`     | This run repeated itself; paused until the cooldown ends. |
-| `bellwether_concurrency_limit` | Too many calls in flight for this project.                |
-| `bellwether_invalid_key`       | Missing or wrong `X-Bellwether-Key` (HTTP 401).           |
-| `bellwether_too_many_failures` | Too many wrong keys from this address (HTTP 429).         |
+| `error.type`                          | Meaning                                                                                                                 |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `bellwether_budget_exceeded`          | Project hit its daily budget.                                                                                           |
+| `bellwether_loop_detected`            | This run repeated itself; paused until the cooldown ends.                                                               |
+| `bellwether_concurrency_limit`        | Too many calls in flight for this project.                                                                              |
+| `bellwether_budget_state_unavailable` | Only with `BELLWETHER_BUDGET_FAIL_MODE=closed`: today's spend is still loading after a restart. Retry in a few seconds. |
+| `bellwether_invalid_key`              | Missing or wrong `X-Bellwether-Key` (HTTP 401).                                                                         |
+| `bellwether_too_many_failures`        | Too many wrong keys from this address (HTTP 429).                                                                       |
 
 Official SDKs treat 429 as "slow down and retry", which is the behaviour you want.
 
@@ -163,14 +178,17 @@ Everything is an environment variable. Everything has a safe default except API 
 
 ### Guard rails
 
-| Variable                         | Default  | Meaning                                                                                   |
-| -------------------------------- | -------- | ----------------------------------------------------------------------------------------- |
-| `BELLWETHER_DAILY_BUDGET_USD`    | none     | Default daily budget per project.                                                         |
-| `BELLWETHER_PROJECT_BUDGETS_USD` | none     | Per-project budgets, `name:usd,name2:usd`. Overrides the default.                         |
-| `BELLWETHER_LOOP_THRESHOLD`      | `10`     | Identical requests (or identical usage) in a row that trip the breaker. `0` turns it off. |
-| `BELLWETHER_LOOP_COOLDOWN`       | `5m`     | How long a tripped run stays blocked.                                                     |
-| `BELLWETHER_MAX_CONCURRENT`      | `0`      | Calls in flight per project. `0` means no cap.                                            |
-| `BELLWETHER_PRICES_FILE`         | built-in | Your own price table (see Limits).                                                        |
+| Variable                          | Default   | Meaning                                                                                                                                                                                            |
+| --------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BELLWETHER_DAILY_BUDGET_USD`     | none      | Default daily budget per project.                                                                                                                                                                  |
+| `BELLWETHER_PROJECT_BUDGETS_USD`  | none      | Per-project budgets, `name:usd,name2:usd`. Overrides the default.                                                                                                                                  |
+| `BELLWETHER_LOOP_THRESHOLD`       | `10`      | Identical requests (or identical usage) in a row that trip the breaker. `0` turns it off.                                                                                                          |
+| `BELLWETHER_LOOP_COOLDOWN`        | `5m`      | How long a tripped run stays blocked.                                                                                                                                                              |
+| `BELLWETHER_MAX_CONCURRENT`       | `0`       | Calls in flight per project. `0` means no cap.                                                                                                                                                     |
+| `BELLWETHER_PRICES_FILE`          | built-in  | Your own price table (see Limits).                                                                                                                                                                 |
+| `BELLWETHER_MODE`                 | `enforce` | `observe` detects and alerts but never blocks. Start here in production.                                                                                                                           |
+| `BELLWETHER_BUDGET_WARN_PERCENTS` | `80`      | Heads-up alert levels, e.g. `50,80,90`. `off` for none.                                                                                                                                            |
+| `BELLWETHER_BUDGET_FAIL_MODE`     | `open`    | `closed` refuses calls for budgeted projects until today's spend is loaded from the database (after a restart). `open` lets them through, so budgets are under-counted until the database answers. |
 
 ### Alerts and postmortems
 
@@ -227,7 +245,7 @@ Each incident sends one alert, then a second message with the postmortem when it
 }
 ```
 
-`event` is `incident` or `postmortem` (the latter also carries `postmortem`). Fields are only ever added, never renamed. `reason` is `loop_detected` or `budget_exceeded`.
+`event` is `incident` or `postmortem` (the latter also carries `postmortem`). Fields are only ever added, never renamed. `reason` is `loop_detected`, `budget_exceeded`, `budget_warning` or `unpriced_model`.
 
 If `BELLWETHER_WEBHOOK_SECRET` is set, each request carries `X-Bellwether-Timestamp` and `X-Bellwether-Signature: sha256=<hex>`, the HMAC-SHA256 of `"<timestamp>.<raw body>"`. Verify it like this:
 
@@ -305,7 +323,10 @@ Be aware of these before relying on it:
 - **Single instance.** Budgets, loop streaks and concurrency caps live in one process's memory. Do not run two gateways behind a load balancer yet. Restart restores today's spend from the database.
 - **If the gateway process dies, agents lose their route** until it restarts. Use a restart policy and health checks.
 - **Events can be dropped** if the database is down for a long time with a full buffer; spend history then undercounts. Calls are never delayed by this.
-- **Prices come from a built-in table.** A model that is not in it is estimated deliberately high so it can never slip past a budget, which means budgets may trip early for new models. Supply `BELLWETHER_PRICES_FILE` to price your models exactly, and keep it up to date.
+- **Prices come from a built-in table.** A model that is not in it is estimated deliberately high so it can never slip past a budget, which means budgets may trip early for new models. The first such call raises an `unpriced_model` alert and the dashboard shows a banner. Supply `BELLWETHER_PRICES_FILE` to price your models exactly, and keep it up to date.
+- **A budget stops new calls, not calls already running.** A call in flight when the budget is reached (including a stream) finishes. Spend can overshoot by what was in flight.
+- **Retries after a 429.** The official OpenAI and Anthropic SDKs retry a few times with a delay and honour `Retry-After`. A loop block uses a long `Retry-After` (the cooldown), so retries do not pile up. Keep SDK `max_retries` low (2 or less) for agents behind Bellwether.
+- **Without `X-Bellwether-Run-Id`, a loop pauses the whole project.** Always send a run id.
 - **Loop detection catches an agent repeating the same request or getting the same usage.** An agent whose conversation grows every turn will not look identical.
 - Budgets reset at 00:00 UTC.
 
@@ -313,7 +334,7 @@ Be aware of these before relying on it:
 
 ```bash
 make test        # unit tests with the race detector
-make selftest    # start the real binary and check 16 behaviours end to end
+make selftest    # start the real binary twice (enforce and observe) and check 21 behaviours end to end
 make demo        # browser demo with Try-it buttons
 make db          # throwaway Postgres in Docker on :5433
 make help        # all targets
